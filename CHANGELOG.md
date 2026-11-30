@@ -1,5 +1,20 @@
 # @fungi.computer/computer
 
+## 0.19.3
+
+### Patch Changes
+
+- Changes since 0.19.2:
+
+  - fix(computers): own the idle-sleep window in agar so Tourtois needs no
+    Computer dependency
+  - fix(computers): say the idle sleep window from its one constant everywhere
+
+- Updated dependencies
+  - @fungi.computer/agar@0.31.0
+  - @fungi.computer/knapsack@0.4.42
+  - @fungi.computer/computer-contract@0.6.19
+
 ## 0.19.2
 
 ### Patch Changes
