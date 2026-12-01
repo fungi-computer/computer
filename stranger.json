@@ -135,6 +135,7 @@
   "localDependencies": [
     "../../forks/capnweb",
     "../../forks/cloudflare-computer",
+    "../agar",
     "../cairn",
     "../computer-contract",
     "../cordyceps",

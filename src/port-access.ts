@@ -9,10 +9,13 @@ import { z } from "zod";
 const visibilitySchema = z.enum(["private", "unlisted", "public"]);
 /** Admission is checked by the host before it issues a port credential. */
 export type PortAccessPrincipal =
-  Readonly<{ userId: string; teamId: string }> | Readonly<{ ownerId: string }>;
+  | Readonly<{ userId: string; teamId: string }>
+  | Readonly<{ ownerId: string }>
+  | Readonly<{ keyId: string }>;
 const principalSchema = z.union([
   z.strictObject({ userId: z.string().min(1), teamId: z.string().min(1) }),
   z.strictObject({ ownerId: z.string().min(1) }),
+  z.strictObject({ keyId: z.string().min(1) }),
 ]);
 /** Visibility belongs to an existing exposed port, never a second catalog. */
 export type PortVisibility = "private" | "unlisted" | "public";

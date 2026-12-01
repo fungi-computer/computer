@@ -1,5 +1,13 @@
 # @fungi.computer/computer
 
+## 0.20.0
+
+### Minor Changes
+
+- Changes since 0.19.3:
+
+  - feat(oyster): issue private preview tickets to computer keys
+
 ## 0.19.3
 
 ### Patch Changes
