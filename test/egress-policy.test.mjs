@@ -216,9 +216,7 @@ test("the owner receives the request without the reference, the body bounded", a
 test("a reference names its owner, Agent, secret and command, and ends with it", async () => {
   const database = new DatabaseSync(":memory:");
   try {
-    const references = createComputerVaultReferences(
-      fromNodeSqlite(database).sql,
-    );
+    const references = createComputerVaultReferences(fromNodeSqlite(database));
     const holder = { owner: "team_a", subject: { kind: "agent", id: "ag_1" } };
     const asked = [];
     const hooks = withVaultExecution(
@@ -304,5 +302,66 @@ test("a reference names its owner, Agent, secret and command, and ends with it",
     );
   } finally {
     database.close();
+  }
+});
+
+test("creation secrets issue only named destination-bound references for the chosen subject", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const references = createComputerVaultReferences(fromNodeSqlite(db));
+    for (const kind of ["computer", "team-key"]) {
+      const holder = {
+        owner: "team_a",
+        subject: { kind, id: "subject_one" },
+        secrets: { API_KEY: "conn_one" },
+      };
+      const grants = [
+        { name: "original_name", connectionId: "conn_one", grantVersion: 1 },
+        { name: "unselected", connectionId: "conn_two", grantVersion: 1 },
+      ];
+      const env = await references.issue(`setup-${kind}`, holder, grants);
+      assert.deepEqual(Object.keys(env), ["API_KEY"]);
+      assert.match(env.API_KEY, /^fvr1\./);
+      assert.deepEqual(
+        (await references.find(env.API_KEY)).subject,
+        holder.subject,
+      );
+      references.close(`setup-${kind}`);
+      assert.equal(await references.find(env.API_KEY), null);
+      await assert.rejects(
+        references.issue(`missing-${kind}`, holder, []),
+        /conn_one.*no longer available/,
+      );
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("the reference subject migration preserves outstanding Agent references", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const owner = fromNodeSqlite(db);
+    owner.sql.exec(
+      "CREATE TABLE computer_vault_references (reference_digest TEXT PRIMARY KEY, invocation_id TEXT NOT NULL, owner TEXT NOT NULL, subject_kind TEXT NOT NULL CHECK(subject_kind='agent'), subject_id TEXT NOT NULL, connection_id TEXT NOT NULL, grant_version INTEGER NOT NULL) STRICT",
+    );
+    owner.sql.exec(
+      "INSERT INTO computer_vault_references VALUES('digest','invocation','team','agent','agent_one','conn',1)",
+    );
+    const references = createComputerVaultReferences(owner);
+    assert.equal(
+      owner.sql
+        .exec("SELECT COUNT(*) AS count FROM computer_vault_references")
+        .toArray()[0].count,
+      1,
+    );
+    const env = await references.issue(
+      "new",
+      { owner: "team", subject: { kind: "computer", id: "computer_one" } },
+      [{ name: "KEY", connectionId: "conn", grantVersion: 1 }],
+    );
+    assert.equal((await references.find(env.KEY)).subject.kind, "computer");
+  } finally {
+    db.close();
   }
 });

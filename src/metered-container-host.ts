@@ -18,17 +18,20 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
   readonly #backing: HostedBacking;
   readonly #size: () => ComputerSize;
   readonly #started: (start: ContainerRuntimeStart) => void;
+  readonly #environment: () => Readonly<Record<string, string>>;
 
   constructor(
     host: IWorkspaceContainerAPI,
     backing: HostedBacking,
     size: () => ComputerSize,
     started: (start: ContainerRuntimeStart) => void,
+    environment: () => Readonly<Record<string, string>> = () => ({}),
   ) {
     this.#host = host;
     this.#backing = backing;
     this.#size = size;
     this.#started = started;
+    this.#environment = environment;
   }
 
   async #report(boot: Promise<{ runtimeId: string }>) {
@@ -43,11 +46,15 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
   }
 
   start(env: Record<string, string>, enableInternet: boolean) {
-    return this.#report(this.#host.start(env, enableInternet));
+    return this.#report(
+      this.#host.start({ ...this.#environment(), ...env }, enableInternet),
+    );
   }
 
   restart(env: Record<string, string>, enableInternet: boolean) {
-    return this.#report(this.#host.restart(env, enableInternet));
+    return this.#report(
+      this.#host.restart({ ...this.#environment(), ...env }, enableInternet),
+    );
   }
 
   status(): ReturnType<IWorkspaceContainerAPI["status"]> {

@@ -1,4 +1,9 @@
 import { boundExecStream } from "./exec-output.js";
+import {
+  createComputerEnvironment,
+  type ComputerCreateEnvironment,
+  type ComputerInitializationResult,
+} from "./create-environment.js";
 import { portPreviewFailure } from "./port-failure.js";
 import { forwardPreviewWaitingForPort } from "./preview-wait.js";
 export type { WorkspaceRuntimeResultOptions } from "@fungi.computer/cloudflare-computer";
@@ -391,6 +396,7 @@ async function exec(
     opened(): void;
   }>,
   resultOptions?: WorkspaceRuntimeResultOptions,
+  environment?: Readonly<Record<string, string>>,
 ) {
   // The host request has already been decoded under its admitted budget.
   const { command, cwd, timeoutMs } = input;
@@ -402,6 +408,7 @@ async function exec(
   const nativeOptions: WorkspaceRuntimeExecOptions<"utf8"> = {
     ...options,
     ...execution?.carriage,
+    env: { ...environment, ...execution?.carriage.env },
   };
   if (execution !== undefined) nativeOptions.id = execution.invocation.id;
   execution?.dispatch();
@@ -528,6 +535,13 @@ class ContainerComputer extends ContainerComputerBase {
    * `observeSync`), not read from this tracker.
    */
   readonly #pullPending = new PullPendingTracker();
+  #creationEnvironment:
+    ReturnType<typeof createComputerEnvironment> | undefined;
+  protected creationEnvironment() {
+    return (this.#creationEnvironment ??= createComputerEnvironment(
+      this.state.storage.sql,
+    ));
+  }
 
   constructor(ctx: DurableObjectState, env: ComputerEnv) {
     super(ctx, env);
@@ -737,6 +751,7 @@ class ContainerComputer extends ContainerComputerBase {
         this.containerRuntimeStarted(start);
         this.hostedRuntimeStarted(start.backing);
       },
+      () => this.creationEnvironment().plain(),
     );
   }
 
@@ -950,6 +965,72 @@ class ContainerComputer extends ContainerComputerBase {
 
 /** One upstream Cloudflare Workspace that advertises and runs its capabilities. */
 export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
+  #initializing: Promise<ComputerInitializationResult> | undefined;
+
+  /** Deliver immutable create input and retain its setup outcome across retries. */
+  initializeCreation(
+    input: ComputerCreateEnvironment,
+    context?: ComputerValue,
+  ): Promise<ComputerInitializationResult> {
+    const environment = this.creationEnvironment();
+    environment.install(input);
+    if (this.#initializing !== undefined) return this.#initializing;
+    const run = async () => {
+      if (context !== undefined)
+        await this.state.storage.put("computer.create.context", context);
+      if (!environment.filesWritten()) {
+        const workspace = await this.readyWorkspace();
+        for (const file of environment.read().files) {
+          const parent = file.path.slice(0, file.path.lastIndexOf("/")) || "/";
+          await workspace.fs.mkdir(parent, { recursive: true });
+          await workspace.fs.writeFile(
+            file.path,
+            file.encoding === "base64"
+              ? Uint8Array.from(atob(file.content), (character) =>
+                  character.charCodeAt(0),
+                )
+              : file.content,
+          );
+        }
+        environment.finishFiles();
+      }
+      return await environment.setup(async (script, accept) => {
+        const result = await this.executeOperationAfterAcceptance(
+          {
+            requestId: mintComputerRequestId(),
+            command: script,
+            timeoutMs: 600_000,
+          },
+          accept,
+          "hosted",
+          undefined,
+          undefined,
+          await this.creationExecutionContext(),
+        );
+        if (result.status === "succeeded") return { status: "ready" };
+        return {
+          status: result.status === "failed" ? "failed" : "unknown",
+          reason:
+            result.status === "failed"
+              ? `Computer setup failed with exit code ${String(result.output?.exitCode ?? "unknown")}.${result.output?.stderr.trim() ? ` ${result.output.stderr.trim().slice(0, 1024)}` : ""}`
+              : `Computer setup ${result.status}: ${result.cause ?? "the runtime did not establish its outcome"}; it will not run again.`,
+        };
+      });
+    };
+    this.#initializing = run().finally(() => {
+      this.#initializing = undefined;
+    });
+    return this.#initializing;
+  }
+
+  /** Hosted owners may bind configured Vault references to each command. */
+  protected async creationExecutionContext(): Promise<
+    ComputerValue | undefined
+  > {
+    return await this.state.storage.get<ComputerValue>(
+      "computer.create.context",
+    );
+  }
   constructor(ctx: DurableObjectState, env: ComputerEnv) {
     super(ctx, env);
     // Reconstruction revokes unfinished exec authority before the first RPC.
@@ -1173,7 +1254,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
 
   get #vaultReferences(): ComputerVaultReferences {
     return (this.#vaultReferenceRecord ??= createComputerVaultReferences(
-      this.state.storage.sql,
+      this.state.storage,
     ));
   }
 
@@ -1995,6 +2076,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
           signal,
           execution,
           resultOptions,
+          this.creationEnvironment().plain(),
         );
         completed = true;
         operations.settle(requestId, output);
@@ -2058,21 +2140,31 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   protected async startProcessAfterAcceptance(
     input: ComputerValue,
     accept: () => void,
-    executionContext?: ComputerValue,
+    requestedContext?: ComputerValue,
   ): Promise<ComputerProcess> {
     const start = processStartInputSchema.parse(input);
     const { command, cwd } = start;
+    const contextForBackend = (backend: string | undefined) =>
+      requestedContext !== undefined &&
+      isVaultExecutionContext(requestedContext) &&
+      (backend === undefined || this.hostedRoute(backend) === undefined)
+        ? undefined
+        : requestedContext;
     const inputHash = await sha256(
       JSON.stringify({ command, cwd: cwd ?? null, port: start.port ?? null }),
     );
     const replay = this.#processes.replay(start, inputHash, accept);
     if (replay !== undefined) {
+      const executionContext = contextForBackend(
+        this.#processes.backend(replay.id),
+      );
       if (executionContext !== undefined) await this.#renewExecution(replay.id);
       return this.#processReceipt(replay, executionContext !== undefined);
     }
     if (start.port !== undefined && isComputerReservedPort(start.port))
       throw new ComputerPortReservedError(start.port);
     const backend = this.routeBackend(undefined, "exec").id;
+    const executionContext = contextForBackend(backend);
     const workspace = await this.readyWorkspace();
     const admission = this.#processes.admit(backend, start, inputHash, accept);
     if (!admission.created) {
@@ -2096,6 +2188,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       const options: WorkspaceRuntimeExecOptions<"utf8"> = {
         id,
         backend,
+        env: this.creationEnvironment().plain(),
         encoding: "utf8",
         timeoutMs: 0,
       };
@@ -2106,7 +2199,8 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
           throw new Error("Computer host execution is unavailable");
         this.#executions.begin(invocation, backend, executionContext);
         const carriage = await hooks.open(invocation, executionContext);
-        if (carriage.env !== undefined) options.env = carriage.env;
+        if (carriage.env !== undefined)
+          options.env = { ...options.env, ...carriage.env };
         if (carriage.stdin !== undefined) options.stdin = carriage.stdin;
       }
       // No awaited work belongs between this fence and the SDK invocation.
@@ -2709,6 +2803,7 @@ export { computerContainerSleepAfterMs } from "./container-policy.js";
 export {
   isVaultExecutionContext,
   vaultExecutionContext,
+  vaultExecutionContextForSubject,
   withVaultExecution,
   type VaultGrantPort,
   type VaultHolder,

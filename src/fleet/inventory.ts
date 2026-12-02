@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import { words } from "@fungi.computer/cairn";
 import { defineIdFamily } from "@fungi.computer/cairn/id";
@@ -14,6 +15,17 @@ import {
   computerPageSchema,
 } from "./inventory-wire.js";
 import type { FleetComputer } from "./inventory-wire.js";
+import {
+  computerCreateEnvironmentSchema,
+  computerCreateEnvironmentIdentity,
+  type ComputerCreateEnvironment,
+} from "../create-environment.js";
+
+/** Replay needs only a fingerprint; initial file contents stay with the Computer. */
+const environmentFingerprint = (input: ComputerCreateEnvironment) =>
+  createHash("sha256")
+    .update(computerCreateEnvironmentIdentity(input))
+    .digest("hex");
 
 const computerIds = defineIdFamily({
   family: "computer",
@@ -82,6 +94,9 @@ export function createFleetInventory(
       );
     sql.exec(
       "CREATE TABLE IF NOT EXISTS hub_team_computer_create_receipts (request_id TEXT PRIMARY KEY, actor_kind TEXT NOT NULL, actor_id TEXT NOT NULL, requested_name TEXT, name TEXT NOT NULL, computer_id TEXT NOT NULL REFERENCES hub_team_computers(computer_id)) STRICT",
+    );
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS computer_create_inputs (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL) STRICT",
     );
   };
   const decode = (row: z.output<typeof rowSchema>): FleetComputer => {
@@ -187,6 +202,28 @@ export function createFleetInventory(
         stored.data.size !== (request.size ?? defaultComputerSize)
       )
         throw new ComputerInventoryError("request_conflict");
+      const initialization = z
+        .object({ fingerprint: z.string() })
+        .optional()
+        .parse(
+          sql
+            .exec(
+              "SELECT fingerprint FROM computer_create_inputs WHERE request_id=?",
+              request.requestId,
+            )
+            .toArray()[0],
+        );
+      const requested = computerCreateEnvironmentSchema.parse({
+        env: request.env,
+        files: request.files,
+        setupScript: request.setupScript,
+      });
+      if (
+        (initialization?.fingerprint ??
+          environmentFingerprint(computerCreateEnvironmentSchema.parse({}))) !==
+        environmentFingerprint(requested)
+      )
+        throw new ComputerInventoryError("request_conflict");
       if (
         !stored.success ||
         stored.data.name !== receipt.data.name ||
@@ -234,6 +271,17 @@ export function createFleetInventory(
         computerId,
       );
       const created = read(computerId);
+      sql.exec(
+        "INSERT INTO computer_create_inputs VALUES(?,?)",
+        request.requestId,
+        environmentFingerprint(
+          computerCreateEnvironmentSchema.parse({
+            env: request.env,
+            files: request.files,
+            setupScript: request.setupScript,
+          }),
+        ),
+      );
       if (created === null) throw new ComputerInventoryError("partial_init");
       return created;
     });

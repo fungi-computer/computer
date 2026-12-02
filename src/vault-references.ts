@@ -1,21 +1,22 @@
 /**
  * Vault references: the only form in which a Vault secret enters a Computer.
  *
- * When a Computer opens an Agent command's native invocation, it asks the
- * owner which secrets that Agent holds and puts one `fvr1.` reference per
+ * When a Computer opens a command's native invocation, it asks the
+ * owner which secrets its subject holds and puts one `fvr1.` reference per
  * secret into that command's environment, under the secret's name. A
- * reference is not the credential. It names the owner, the secret, the Agent
+ * reference is not the credential. It names the owner, the secret, the subject
  * and this command's invocation, and only this Computer's egress gateway resolves it,
  * only while that invocation is live. The gateway then asks the owner to place
  * the real value on a request to one of the secret's bound destinations. Only
  * a reference's digest is stored, so a copy on another Computer, or after its
  * command ended, names nothing.
  *
- * Apps hold no Vault power: the only subject a reference can name is an Agent.
+ * Apps hold no Vault power. Subjects are Agents, Computers and Team keys.
  */
-import type {
-  ComputerExecutionHostHooks,
-  ComputerValue,
+import {
+  computerValueSchema,
+  type ComputerExecutionHostHooks,
+  type ComputerValue,
 } from "@fungi.computer/computer-contract";
 import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import { z } from "zod";
@@ -33,7 +34,7 @@ export function vaultReferencesIn(text: string): readonly string[] {
 }
 
 const subjectSchema = z.strictObject({
-  kind: z.literal("agent"),
+  kind: z.enum(["agent", "computer", "team-key"]),
   // Veil's Connection identifier grammar.
   id: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/u),
 });
@@ -43,16 +44,32 @@ const vaultHolderSchema = z.strictObject({
   /** The host's name for the secrets' owner: Hub's Team, Oyster's directory. */
   owner: z.string().min(1).max(256),
   subject: subjectSchema,
+  /** Creation binds explicit environment names to existing Connections. */
+  secrets: z
+    .record(z.string().regex(environmentName), z.string().min(1).max(128))
+    .optional(),
 });
-/** Whose secrets one Agent command may name. */
+/** Whose secrets one command may name. */
 export type VaultHolder = z.output<typeof vaultHolderSchema>;
 const vaultExecutionContextSchema = z.strictObject({
   vault: vaultHolderSchema,
 });
 
-/** The durable, secret-free context of one Agent command that may hold references. */
+/** The durable, secret-free context of one command that may hold references. */
 export function vaultExecutionContext(holder: VaultHolder): ComputerValue {
-  return vaultExecutionContextSchema.parse({ vault: holder });
+  return computerValueSchema.parse(
+    vaultExecutionContextSchema.parse({ vault: holder }),
+  );
+}
+
+/** Keep configured aliases, but bind command references to the current caller. */
+export function vaultExecutionContextForSubject(
+  context: ComputerValue | undefined,
+  holder: Pick<VaultHolder, "owner" | "subject">,
+): ComputerValue | undefined {
+  if (context === undefined) return undefined;
+  const saved = vaultExecutionContextSchema.parse(context).vault;
+  return vaultExecutionContext({ ...saved, ...holder });
 }
 
 export function isVaultExecutionContext(context: ComputerValue): boolean {
@@ -83,7 +100,7 @@ export type VaultReferenceAdmission = Readonly<{
 const referenceRowSchema = z.object({
   invocation_id: z.string(),
   owner: z.string(),
-  subject_kind: z.literal("agent"),
+  subject_kind: subjectSchema.shape.kind,
   subject_id: z.string(),
   connection_id: z.string(),
   grant_version: z.number().int().positive(),
@@ -106,12 +123,36 @@ async function referenceDigest(reference: string): Promise<string> {
 }
 
 /** This Computer's reference rows, in its own SQLite storage. */
-export function createComputerVaultReferences(sql: WatchdogSqliteOwner["sql"]) {
+export function createComputerVaultReferences(owner: WatchdogSqliteOwner) {
+  const { sql } = owner;
+  const previous = z
+    .object({ sql: z.string() })
+    .optional()
+    .parse(
+      sql
+        .exec(
+          "SELECT sql FROM sqlite_master WHERE type='table' AND name='computer_vault_references'",
+        )
+        .toArray()[0],
+    );
+  if (previous?.sql.includes("CHECK(subject_kind='agent')"))
+    owner.transactionSync(() => {
+      sql.exec(
+        "ALTER TABLE computer_vault_references RENAME TO computer_vault_references_previous",
+      );
+      sql.exec(
+        "CREATE TABLE computer_vault_references (reference_digest TEXT PRIMARY KEY, invocation_id TEXT NOT NULL, owner TEXT NOT NULL, subject_kind TEXT NOT NULL CHECK(subject_kind IN ('agent','computer','team-key')), subject_id TEXT NOT NULL, connection_id TEXT NOT NULL, grant_version INTEGER NOT NULL) STRICT",
+      );
+      sql.exec(
+        "INSERT INTO computer_vault_references SELECT * FROM computer_vault_references_previous",
+      );
+      sql.exec("DROP TABLE computer_vault_references_previous");
+    });
   sql.exec(`CREATE TABLE IF NOT EXISTS computer_vault_references (
     reference_digest TEXT PRIMARY KEY,
     invocation_id TEXT NOT NULL,
     owner TEXT NOT NULL,
-    subject_kind TEXT NOT NULL CHECK(subject_kind='agent'),
+    subject_kind TEXT NOT NULL CHECK(subject_kind IN ('agent','computer','team-key')),
     subject_id TEXT NOT NULL,
     connection_id TEXT NOT NULL,
     grant_version INTEGER NOT NULL
@@ -126,11 +167,24 @@ export function createComputerVaultReferences(sql: WatchdogSqliteOwner["sql"]) {
      */
     async issue(
       invocationId: string,
-      { owner, subject }: VaultHolder,
+      { owner, subject, secrets }: VaultHolder,
       grants: readonly VaultSecretGrant[],
     ): Promise<Readonly<Record<string, string>>> {
       const environment: Record<string, string> = {};
-      const ordered = [...grants].sort((left, right) =>
+      const selected =
+        secrets === undefined
+          ? grants
+          : Object.entries(secrets).map(([name, connectionId]) => {
+              const grant = grants.find(
+                (entry) => entry.connectionId === connectionId,
+              );
+              if (grant === undefined)
+                throw new Error(
+                  `Vault secret ${connectionId}: its grant is no longer available.`,
+                );
+              return { ...grant, name };
+            });
+      const ordered = [...selected].sort((left, right) =>
         left.connectionId.localeCompare(right.connectionId),
       );
       for (const grant of ordered) {

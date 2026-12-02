@@ -113,6 +113,54 @@ async function filesRead(worker, input) {
 let worker;
 async function proveRuntime() {
   worker = await startWorker();
+  const initialization = {
+    env: {
+      CREATE_MODE: { secret: false, value: "created-with-env" },
+      CREATE_TOKEN: { secret: true, connectionId: "fixture_credential" },
+    },
+    files: [
+      { path: "/workspace/create/input.txt", content: "initial" },
+      {
+        path: "/workspace/create/binary.bin",
+        content: "/wA=",
+        encoding: "base64",
+      },
+    ],
+    setupScript:
+      'printf "%s" "$CREATE_TOKEN" > /workspace/create/reference.txt; printf "%s" "$CREATE_MODE" > /workspace/create/setup.txt; printf "once\\n" >> /workspace/create/runs.txt',
+  };
+  const initialize = async () => {
+    const response = await fetch(`${worker.baseUrl}/initialize`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(initialization),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: "ready" });
+  };
+  await initialize();
+  assert.equal(
+    (
+      await call(worker, "bash", {
+        command: "od -An -tx1 /workspace/create/binary.bin",
+      })
+    ).stdout.trim(),
+    "ff 00",
+  );
+  assert.match(
+    (await call(worker, "read", { path: "/workspace/create/reference.txt" }))
+      .content,
+    /^fvr1\.[A-Za-z0-9_-]{43}$/u,
+  );
+  assert.equal(
+    (await call(worker, "read", { path: "/workspace/create/setup.txt" }))
+      .content,
+    "created-with-env",
+  );
+  await call(worker, "write", {
+    path: "/workspace/create/input.txt",
+    content: "changed after setup",
+  });
   const capabilities = capabilitiesResult.parse(
     await (await fetch(`${worker.baseUrl}/capabilities`)).json(),
   );
@@ -147,6 +195,17 @@ async function proveRuntime() {
   await stopWorker(worker);
 
   worker = await startWorker();
+  await initialize();
+  assert.equal(
+    (await call(worker, "read", { path: "/workspace/create/runs.txt" }))
+      .content,
+    "once\n",
+  );
+  assert.equal(
+    (await call(worker, "read", { path: "/workspace/create/input.txt" }))
+      .content,
+    "changed after setup",
+  );
   const read = readResult.parse(
     await call(worker, "read", { path: proofPath }),
   );

@@ -1,5 +1,16 @@
 # @fungi.computer/computer
 
+## 0.21.0
+
+### Minor Changes
+
+- Changes since 0.20.4:
+
+  - fix(computer): bind vault references to the executing team key
+  - fix(computer): stop validation at the initial file count limit
+  - fix(computer): validate setup admission from its durable fence
+  - feat(computer): initialize environment files and setup on creation
+
 ## 0.20.4
 
 ### Patch Changes

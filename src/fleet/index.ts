@@ -48,3 +48,10 @@ export {
   type FleetLifecycleFact,
 } from "./lifecycle.js";
 export { createFleetComputers } from "./computers.js";
+export {
+  computerCreateEnvironmentSchema,
+  ComputerEnvironmentError,
+  ComputerInitializationError,
+  type ComputerCreateEnvironment,
+  type ComputerInitializationResult,
+} from "../create-environment.js";

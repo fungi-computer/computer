@@ -96,6 +96,52 @@ compare-and-replace save pulls first, so a newer terminal edit surfaces as an
 honest conflict instead of a silent overwrite, while a blind write still
 overwrites the container's copy.
 
+## Create with an environment, files and setup
+
+Hub's Computer create request accepts `env`, `files` and `setupScript` alongside
+`name`, `size` and its request ID. The environment is immutable for that
+creation: replaying the request ID with different content refuses instead of
+changing it.
+
+```json
+{
+  "env": {
+    "MODE": { "secret": false, "value": "development" },
+    "API_TOKEN": { "secret": true, "connectionId": "existing_vault_secret" }
+  },
+  "files": [{ "path": "/workspace/config.txt", "content": "development" }],
+  "setupScript": "cat /workspace/config.txt"
+}
+```
+
+Environment names use portable shell identifiers. There are at most 100 entries
+and 64 KiB of serialized environment data. Initial files contain UTF-8 text by
+default, or base64 bytes with `"encoding": "base64"`. They use unique paths
+under `/workspace/` without `.` or `..` segments, and are limited to 100 files,
+128 KiB decoded each and 1 MiB decoded together. Setup accepts at most 16,384
+characters and runs on the hosted backend with a ten-minute timeout, after files
+arrive.
+
+Secret entries must name existing destination-bound HTTP secrets in the Team's
+Vault. They cannot carry a value. A missing secret or denied use refuses before
+allocation and names the secret and cause. A member must have Vault management
+authority; a Team key needs both `secret.use` scope and an existing live grant.
+A Team key also needs `computer.command` on all Computers for setup or plain
+startup environment, and `files.write` on all Computers for initial files; the
+new Computer does not yet have an ID that a selected-resource grant can name.
+The runtime issues invocation-scoped references to ordinary hosted commands and
+setup. The Vault places the credential on admitted outbound requests; neither
+setup nor the guest receives its clear value. Agent and App invocations retain
+their own credential authority. Plain values also reach terminals; Vault
+references are scoped to recorded commands and processes, not terminal sessions.
+
+Setup's durable dispatch fence survives Computer reconstruction and ordinary
+operation receipt expiry. A successful replay neither rewrites initial files nor
+runs setup again. Failure returns its exit status; an interrupted dispatch
+returns an uncertain outcome and never repeats possible side effects. Creation
+may have allocated the Computer before file delivery or setup fails; reuse the
+original request ID to recover delivery or read the retained setup outcome.
+
 ## Choose an execution backend
 
 [Backend routing](src/computer-backends.ts) owns these choices:

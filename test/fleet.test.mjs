@@ -3,10 +3,260 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { checkComputerGrant } from "../dist/fleet/index.js";
+import {
+  checkComputerGrant,
+  createFleetInventory,
+} from "../dist/fleet/index.js";
 import { DatabaseSync } from "node:sqlite";
 import { fromNodeSqlite } from "@fungi.computer/watchdog/node-sqlite";
 import { computerInternetAccess } from "../dist/internet-access.js";
+import {
+  computerCreateEnvironmentSchema,
+  createComputerEnvironment,
+} from "../dist/create-environment.js";
+
+test("creation accepts only bounded values or named Vault references, never a secret value", () => {
+  const parse = (input) =>
+    computerCreateEnvironmentSchema.safeParse(input).success;
+  assert.equal(
+    parse({
+      env: {
+        TOKEN: { secret: true, connectionId: "secret_one" },
+        MODE: { secret: false, value: "test" },
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    parse({ env: { TOKEN: { secret: true, value: "raw-canary" } } }),
+    false,
+  );
+  assert.equal(
+    parse({
+      env: {
+        TOKEN: {
+          secret: true,
+          connectionId: "secret_one",
+          value: "raw-canary",
+        },
+      },
+    }),
+    false,
+  );
+  assert.equal(parse({ env: { MODE: { secret: false, value: "\0" } } }), false);
+  assert.equal(
+    parse({
+      env: Object.fromEntries(
+        Array.from({ length: 101 }, (_, i) => [
+          `V${i}`,
+          { secret: false, value: "x" },
+        ]),
+      ),
+    }),
+    false,
+  );
+  assert.equal(
+    parse({ env: { VALUE: { secret: false, value: "é".repeat(32_768) } } }),
+    false,
+  );
+  assert.equal(
+    parse({
+      files: [
+        { path: "/workspace/a", content: "a" },
+        { path: "/workspace/a", content: "b" },
+      ],
+    }),
+    false,
+  );
+  assert.equal(
+    parse({ files: [{ path: "/workspace/../a", content: "a" }] }),
+    false,
+  );
+  assert.equal(
+    parse({ files: [{ path: "/workspace/a", content: "x".repeat(131_073) }] }),
+    false,
+  );
+});
+
+test("initial file bytes use a maintained base64 decoder and decoded size bounds", () => {
+  const parse = (content) =>
+    computerCreateEnvironmentSchema.safeParse({
+      files: [{ path: "/workspace/binary", encoding: "base64", content }],
+    }).success;
+  assert.equal(parse(Buffer.from([0, 255, 128]).toString("base64")), true);
+  assert.equal(parse("invalid base64"), false);
+  assert.equal(parse(Buffer.alloc(131_073).toString("base64")), false);
+});
+
+test("initial files must live in the subtree mounted into the guest", () => {
+  assert.equal(
+    computerCreateEnvironmentSchema.safeParse({
+      files: [
+        { path: "/workspace/a", content: "a" },
+        { path: "/workspace/a/b", content: "b" },
+      ],
+    }).success,
+    false,
+  );
+  for (const path of ["/tmp/config", "/workspace-other/config", "/workspace"]) {
+    assert.equal(
+      computerCreateEnvironmentSchema.safeParse({
+        files: [{ path, content: "config" }],
+      }).success,
+      false,
+    );
+  }
+});
+
+test("an oversized initial file list refuses before checking path overlaps", () => {
+  const result = computerCreateEnvironmentSchema.safeParse({
+    files: Array.from({ length: 101 }, () => ({
+      path: "/workspace/repeated",
+      content: "",
+    })),
+  });
+  assert.equal(result.success, false);
+  assert.deepEqual(
+    result.error.issues.map(({ code }) => code),
+    ["too_big"],
+  );
+});
+
+test("a creation replay binds env, files and setup and ignores environment map order", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const inventory = createFleetInventory(fromNodeSqlite(db));
+    inventory.ensure();
+    const actor = { kind: "user", id: "owner" };
+    const request = {
+      requestId: "create-one",
+      env: {
+        A: { secret: false, value: "a" },
+        B: { secret: true, connectionId: "secret_b" },
+      },
+      files: [{ path: "/workspace/a", content: "a" }],
+      setupScript: "echo init",
+    };
+    const first = inventory.create(actor, request);
+    assert.deepEqual(
+      inventory.create(actor, {
+        ...request,
+        env: { B: request.env.B, A: request.env.A },
+      }),
+      first,
+    );
+    for (const change of [
+      { env: {} },
+      { files: [] },
+      { setupScript: "echo changed" },
+    ])
+      assert.throws(
+        () => inventory.create(actor, { ...request, ...change }),
+        /request_conflict/,
+      );
+    assert.equal(inventory.count(), 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("creation setup and initial files survive reconstruction without rerunning setup", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const sql = fromNodeSqlite(db).sql;
+    const input = computerCreateEnvironmentSchema.parse({
+      env: {
+        TOKEN: { secret: true, connectionId: "secret_one" },
+        MODE: { secret: false, value: "test" },
+      },
+      setupScript: "do-setup",
+    });
+    const state = createComputerEnvironment(sql);
+    state.install(input);
+    assert.deepEqual(state.plain(), { MODE: "test" });
+    state.finishFiles();
+    let runs = 0;
+    const execute = async (script, accept) => {
+      assert.equal(script, "do-setup");
+      accept();
+      runs++;
+      return { status: "ready" };
+    };
+    assert.deepEqual(await state.setup(execute), { status: "ready" });
+    const reconstructed = createComputerEnvironment(sql);
+    reconstructed.install(input);
+    assert.equal(reconstructed.filesWritten(), true);
+    assert.deepEqual(await reconstructed.setup(execute), { status: "ready" });
+    assert.equal(runs, 1);
+    assert.throws(
+      () => reconstructed.install({ ...input, setupScript: "different" }),
+      /conflicts/,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("setup remains retryable when backend admission refuses before accepting it", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const state = createComputerEnvironment(fromNodeSqlite(db).sql);
+    state.install(
+      computerCreateEnvironmentSchema.parse({
+        setupScript: "create-side-effect",
+      }),
+    );
+    await assert.rejects(
+      state.setup(async () => {
+        throw new Error("No hosted backend is available");
+      }),
+      /No hosted backend/,
+    );
+    assert.deepEqual(
+      await state.setup(async (_script, accept) => {
+        accept();
+        return { status: "ready" };
+      }),
+      { status: "ready" },
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("an interrupted or failed setup never becomes permission to repeat its side effects", async () => {
+  for (const interrupted of [false, true]) {
+    const db = new DatabaseSync(":memory:");
+    try {
+      const state = createComputerEnvironment(fromNodeSqlite(db).sql);
+      state.install(
+        computerCreateEnvironmentSchema.parse({
+          setupScript: "create-side-effect",
+        }),
+      );
+      let runs = 0;
+      const execute = async (_script, accept) => {
+        accept();
+        runs++;
+        if (interrupted) throw new Error("lost process");
+        return {
+          status: "failed",
+          reason: "Computer setup failed with exit code 7.",
+        };
+      };
+      if (interrupted)
+        await assert.rejects(state.setup(execute), /lost process/);
+      else assert.equal((await state.setup(execute)).status, "failed");
+      const result = await createComputerEnvironment(
+        fromNodeSqlite(db).sql,
+      ).setup(execute);
+      assert.equal(result.status, interrupted ? "unknown" : "failed");
+      assert.equal(runs, 1);
+    } finally {
+      db.close();
+    }
+  }
+});
 
 test("a Computer's Internet access defaults on and persists off independently of other Computers", () => {
   const first = new DatabaseSync(":memory:");

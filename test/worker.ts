@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { computerCreateEnvironmentSchema } from "../src/create-environment.js";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { waitForNativeHandle } from "./native-readiness.js";
@@ -25,6 +26,8 @@ import {
 } from "@fungi.computer/cloudflare-computer";
 import {
   ComputerDO as NativeComputerDO,
+  withVaultExecution,
+  vaultExecutionContext,
   ComputerOperationConflictError,
   ComputerRequestInvalidError,
   createComputerFilesPort,
@@ -784,46 +787,85 @@ export class ComputerDO extends NativeComputerDO {
 
   /** Test host cargo stays in memory; no test route accepts or returns it. */
   protected override executionHooks(): ComputerExecutionHostHooks {
-    return {
-      open: async (invocation, context) => {
-        z.strictObject({ kind: z.literal("carriage-proof") }).parse(context);
-        this.#invocationId = invocation.id;
-        this.#selectedBackends.set(invocation.id, this.requireHostedRoute().id);
-        const secret = crypto.randomUUID();
-        this.#carriagePresenters.set(invocation.id, secret);
-        this.#carriageOpens++;
-        if (this.#refuseOpen) throw new Error("Fixture host issuance refused");
-        await this.#openGate?.promise;
-        return {
-          env: { HOST_ONLY_CARRIAGE: secret },
-          stdin: this.#binaryStdin
-            ? new TextEncoder().encode(`${secret}\n`)
-            : `${secret}\n`,
-        };
+    return withVaultExecution(
+      this.vaultExecutionHooks({
+        grants: () =>
+          Promise.resolve([
+            {
+              name: "FIXTURE_TOKEN",
+              connectionId: "fixture_credential",
+              grantVersion: 1,
+            },
+          ]),
+      }),
+      {
+        open: async (invocation, context) => {
+          z.strictObject({ kind: z.literal("carriage-proof") }).parse(context);
+          this.#invocationId = invocation.id;
+          this.#selectedBackends.set(
+            invocation.id,
+            this.requireHostedRoute().id,
+          );
+          const secret = crypto.randomUUID();
+          this.#carriagePresenters.set(invocation.id, secret);
+          this.#carriageOpens++;
+          if (this.#refuseOpen)
+            throw new Error("Fixture host issuance refused");
+          await this.#openGate?.promise;
+          return {
+            env: { HOST_ONLY_CARRIAGE: secret },
+            stdin: this.#binaryStdin
+              ? new TextEncoder().encode(`${secret}\n`)
+              : `${secret}\n`,
+          };
+        },
+        renew: () => {
+          this.#carriageRenewals++;
+          this.#renewProofs.push(this.#nativeProbes > 0);
+          return Promise.resolve();
+        },
+        close: (invocation, _context, reason) => {
+          this.#nativeExitBeforeCallbacks.push(
+            reason === "native_exit"
+              ? this.#nativeExitEvents.has(invocation.id)
+              : null,
+          );
+          this.#invocationId = invocation.id;
+          this.#closedBeforeCallbacks.push(
+            this.#durablyClosed(invocation.id, reason),
+          );
+          this.#closeReasons.push(reason);
+          this.#carriageCloses++;
+          return Promise.resolve();
+        },
       },
-      renew: () => {
-        this.#carriageRenewals++;
-        this.#renewProofs.push(this.#nativeProbes > 0);
-        return Promise.resolve();
-      },
-      close: (invocation, _context, reason) => {
-        this.#nativeExitBeforeCallbacks.push(
-          reason === "native_exit"
-            ? this.#nativeExitEvents.has(invocation.id)
-            : null,
-        );
-        this.#invocationId = invocation.id;
-        this.#closedBeforeCallbacks.push(
-          this.#durablyClosed(invocation.id, reason),
-        );
-        this.#closeReasons.push(reason);
-        this.#carriageCloses++;
-        return Promise.resolve();
-      },
-    };
+    );
   }
 
   public override async fetch(request: Request): Promise<Response> {
+    if (
+      new URL(request.url).pathname === "/test-create" &&
+      request.method === "POST"
+    ) {
+      const input = computerCreateEnvironmentSchema.parse(await request.json());
+      const secrets = Object.fromEntries(
+        Object.entries(input.env).flatMap(([name, entry]) =>
+          entry.secret ? [[name, entry.connectionId]] : [],
+        ),
+      );
+      return Response.json(
+        await this.initializeCreation(
+          input,
+          Object.keys(secrets).length === 0
+            ? undefined
+            : vaultExecutionContext({
+                owner: "fixture_team",
+                subject: { kind: "computer", id: "fixture_computer" },
+                secrets,
+              }),
+        ),
+      );
+    }
     const url = new URL(request.url);
     if (url.pathname === "/test-execution-law" && request.method === "POST")
       return await this.#executionLaw(request);
@@ -1099,6 +1141,15 @@ export default {
     if (onBoxVm !== undefined) return await onBoxVm;
     const computer = env.COMPUTER.getByName("proof-home");
     const url = new URL(request.url);
+    if (url.pathname === "/initialize" && request.method === "POST") {
+      // SAFETY: this test binding exposes its own fetch-only fixture routes.
+      const stub = computer as ComputerRpc & {
+        fetch: (request: Request) => Promise<Response>;
+      };
+      return await stub.fetch(
+        new Request(new URL("/test-create", request.url), request),
+      );
+    }
     if (url.pathname === "/binary-file") {
       const path = z.string().parse(url.searchParams.get("path"));
       if (request.method === "PUT") {
