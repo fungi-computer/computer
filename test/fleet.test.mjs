@@ -1366,3 +1366,43 @@ test("a save that keeps failing keeps the Computer up and says so loudly on the 
     ["computer_idle_stop_failed", "computer_idle_stop_stuck"],
   ]);
 });
+
+test("the owner sees the pool-full cause while the Computer sleeps, and a new runtime clears it", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/lifecycle.js");
+  const backing = { kind: "on-box-vm", hostId: "host-one" };
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    backend: {
+      attachedBackends: () => [backing],
+      describeBackends: () => [
+        {
+          id: "vm-host-one",
+          kind: "on-box-vm",
+          hostId: "host-one",
+          status: "ready",
+        },
+      ],
+      vmQueuePosition: async () => null,
+    },
+  });
+  try {
+    const reason = "Scratch pool full: Computer alpha used 15032385536 bytes";
+    f.runtime.running = false;
+    f.runtime.runtimeId = null;
+    f.runtime.exit = {
+      code: "scratch_pool_full",
+      reason,
+      exitedAt: f.clock.now,
+    };
+    assert.deepEqual(await f.fleet.readComputerState(), {
+      state: "sleeping",
+      reason,
+    });
+    f.runtime.running = true;
+    f.runtime.runtimeId = "runtime-two";
+    f.runtime.exit = null;
+    assert.deepEqual(await f.fleet.readComputerState(), { state: "running" });
+  } finally {
+    f.database.close();
+  }
+});

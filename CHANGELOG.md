@@ -1,5 +1,22 @@
 # @fungi.computer/computer
 
+## 0.22.0
+
+### Minor Changes
+
+- Changes since 0.21.0:
+
+  - fix(computer): preserve ordinary sleep in the public json contract
+  - fix(computer): preserve json stop causes through queued starts
+  - feat(computer): stop the largest scratch writer under pool pressure
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/agar@0.33.0
+  - @fungi.computer/knapsack@0.4.46
+  - @fungi.computer/computer-contract@0.6.23
+
 ## 0.21.0
 
 ### Minor Changes

@@ -169,6 +169,7 @@ const vmIngressAudience = "computer-vm-ingress";
 const exitSchema = z.lazy(() =>
   z.strictObject({
     reason: z.string().max(1_024),
+    code: z.literal("scratch_pool_full").exactOptional(),
     exitedAt: z.number().int().nonnegative(),
   }),
 );

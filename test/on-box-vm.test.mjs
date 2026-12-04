@@ -287,3 +287,16 @@ test(
     ]);
   },
 );
+
+test("the signed host status preserves the scratch-pool stop code and named cause", async (t) => {
+  const exit = {
+    code: "scratch_pool_full",
+    reason: "Scratch pool full: Computer alpha used 15032385536 bytes",
+    exitedAt: 1000,
+  };
+  t.mock.method(globalThis, "fetch", async () =>
+    globalThis.Response.json({ running: false, runtimeId: null, exit }),
+  );
+  assert.deepEqual(await host.exitInfo(), exit);
+  assert.deepEqual(await host.status(), { running: false, exit });
+});

@@ -59,6 +59,10 @@ export type ComputerGrant = z.output<typeof computerGrantSchema>;
 /** State visible without knowing which application hosts the Computer. */
 export const computerStateSchema = z.union([
   z.strictObject({ state: z.enum(["running", "sleeping", "starting"]) }),
+  z.strictObject({
+    state: z.literal("sleeping"),
+    reason: z.string().min(1).max(1_024),
+  }),
   // An owed start ended without running; start again. `reason` says why
   // where the reader asked for it or decodes extra keys: released strict
   // readers, and Hubs from before it, see `start_failed` alone. Two shapes,

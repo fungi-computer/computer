@@ -206,6 +206,7 @@ export class FleetLifecycle {
     )?.queuePosition;
     if (position != null) return { state: "queued" as const, position };
     if (this.#startingHosted > 0) return { state: "starting" as const };
+    let stoppedReason: string | undefined;
     for (const backing of this.ports.backend.attachedBackends()) {
       if (backing.kind === "on-box-vm") {
         const runtime = await this.ports.backend
@@ -218,6 +219,8 @@ export class FleetLifecycle {
                 ? ("starting" as const)
                 : ("running" as const),
           };
+        if (runtime.exit?.code === "scratch_pool_full")
+          stoppedReason = runtime.exit.reason;
       } else if (
         backing.kind === "platform-container" &&
         (await this.ports.backend.containerRunning(backing))
@@ -225,6 +228,11 @@ export class FleetLifecycle {
         return { state: "running" as const };
       }
     }
+    if (
+      !backends.some((backend) => backend.status === "online") &&
+      stoppedReason !== undefined
+    )
+      return { state: "sleeping" as const, reason: stoppedReason };
     return {
       state: backends.some((backend) => backend.status === "online")
         ? ("running" as const)
