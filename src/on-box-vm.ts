@@ -3,6 +3,8 @@ import type {
   WorkspaceRef,
 } from "@fungi.computer/cloudflare-computer/backends/container";
 import { z } from "zod";
+import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { computerSizeSchema, type ComputerSize } from "./computer-backends.js";
 import * as Data from "effect/Data";
 import * as Option from "effect/Option";
@@ -173,6 +175,14 @@ const exitSchema = z.lazy(() =>
     exitedAt: z.number().int().nonnegative(),
   }),
 );
+export const onBoxVmExitEventSchema = z.strictObject({
+  runtimeId: z.string().min(1).max(128),
+  reason: z.string().max(1_024),
+  code: z.literal("scratch_pool_full").exactOptional(),
+  exitedAt: z.number().int().nonnegative(),
+});
+export type OnBoxVmExitEvent = z.output<typeof onBoxVmExitEventSchema>;
+
 const vmStateSchema = z.strictObject({
   running: z.boolean(),
   runtimeId: z.string().min(1).max(128).nullable(),
@@ -505,6 +515,19 @@ export function onBoxVmIngress(
   const match = ingressPath.exec(url.pathname);
   if (match === null) return undefined;
   const [, id = "", rest = "/"] = match;
+  if (rest === "/exited") {
+    const ingress = new Hono();
+    ingress.use(
+      bodyLimit({
+        maxSize: 4096,
+        onError: () => new Response(null, { status: 404 }),
+      }),
+    );
+    ingress.post("*", (context) =>
+      verifiedVmIngress(context.req.raw, env, computers, id, rest, url.search),
+    );
+    return Promise.resolve(ingress.fetch(request));
+  }
   return verifiedVmIngress(request, env, computers, id, rest, url.search);
 }
 
@@ -513,6 +536,7 @@ async function ingressHost(
   request: Request,
   env: OnBoxVmEnv,
   vmId: string,
+  digest: string | null = null,
 ): Promise<string | undefined> {
   try {
     return await verifySeamRequest(
@@ -521,7 +545,7 @@ async function ingressHost(
       request.method,
       request.url,
       request.headers.get(seamHeader),
-      null,
+      digest,
       ingressReplay(env, vmId),
     );
   } catch (cause) {
@@ -581,7 +605,13 @@ async function verifiedVmIngress(
   rest: string,
   search: string,
 ): Promise<Response> {
-  const hostId = await ingressHost(request, env, id);
+  const exited = rest === "/exited";
+  if (exited && request.method !== "POST")
+    return new Response(null, { status: 404 });
+  const digest = exited
+    ? await seamBodyDigest(await request.clone().arrayBuffer())
+    : null;
+  const hostId = await ingressHost(request, env, id, digest);
   if (hostId === undefined) return new Response(null, { status: 404 });
   const headers = new Headers(request.headers);
   headers.delete(seamHeader);
@@ -590,7 +620,9 @@ async function verifiedVmIngress(
   headers.delete("x-computer-vm-egress-token");
   headers.delete("x-computer-vm-egress-url");
   const target = new URL(`${rest}${search}`, "http://computer.internal");
-  if (token === null) {
+  if (exited) {
+    target.search = "";
+  } else if (token === null) {
     const response = vmCallbackTarget(target);
     if (response !== null) return response;
   } else vmEgressTarget(target, headers, token, egressUrl);

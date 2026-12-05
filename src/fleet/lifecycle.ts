@@ -1,3 +1,4 @@
+import type { OnBoxVmExitEvent } from "../on-box-vm.js";
 import * as Data from "effect/Data";
 import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import type {
@@ -46,6 +47,8 @@ export type FleetLifecyclePorts = Readonly<{
   alarm: Pick<DurableObjectState, "waitUntil">;
   computerId: string | undefined;
   runtimeWatchMs: string | undefined;
+  /** A host with durable jobs takes custody of an idle save-and-stop. */
+  idleStop?: (runtimeId: string) => Promise<void>;
   backend: Readonly<{
     state: Pick<DurableObjectState, "id" | "waitUntil"> & {
       container?: Pick<
@@ -118,6 +121,7 @@ export class FleetLifecycle {
   #lastHostedActivity = Date.now();
   #recycling: Promise<ComputerVmRecycleError | undefined> | undefined;
   #observing: Promise<HostedBacking[]> | undefined;
+  #stopping: Promise<void> | undefined;
   #recycleRuntimeId: string | undefined;
   #facts: FleetLifecycleFact[] = [];
 
@@ -584,6 +588,10 @@ export class FleetLifecycle {
       this.sleepDue(runtimeId, now) &&
       (await this.quietOnHost(backing, now))
     ) {
+      if (this.ports.idleStop !== undefined) {
+        await this.ports.idleStop(runtimeId);
+        return { running: true, at: this.billedThrough(runtimeId, now) };
+      }
       try {
         // Save the files before the runtime goes: a failed save keeps it up.
         // A write made directly on the VM (SSH, a served port) between this
@@ -608,6 +616,79 @@ export class FleetLifecycle {
     return { running, at: this.billedThrough(runtimeId, exitedAt) };
   }
 
+  /** Recheck activity after a durable idle-stop wake before saving or destroying. */
+  async stopIdleRuntime(runtimeId: string): Promise<void> {
+    if (this.#stopping !== undefined) return this.#stopping;
+    const stopping = this.performIdleStop(runtimeId);
+    this.#stopping = stopping;
+    try {
+      await stopping;
+    } finally {
+      this.#stopping = undefined;
+    }
+  }
+
+  private async performIdleStop(runtimeId: string): Promise<void> {
+    this.usage.ensure();
+    const row = this.usage
+      .open()
+      .find((runtime) => runtime.runtimeId === runtimeId);
+    const now = Date.now();
+    if (
+      row === undefined ||
+      this.hasPendingOperations ||
+      !this.sleepDue(runtimeId, now) ||
+      !(await this.quietOnHost(row.backing, now))
+    )
+      return;
+    await this.ports.backend.syncRecycledWorkspace(row.backing);
+    await this.destroyRuntime(row.backing, "Computer idle timeout");
+    this.ports.backend.endedByIdleSleep(attachedBackendId(row.backing));
+    this.usage.observe(runtimeId, {
+      running: false,
+      at: this.billedThrough(runtimeId, now),
+    });
+    if (!this.usage.hasAnyOpen())
+      this.#facts.push({ kind: "reservation.release" });
+  }
+
+  /** Accept only an exit for the currently open runtime on its pinned backing. */
+  runtimeExited(hostId: string, event: OnBoxVmExitEvent): boolean {
+    this.usage.ensure();
+    const backing = this.usage
+      .open()
+      .find(
+        (row) =>
+          row.runtimeId === event.runtimeId &&
+          row.backing.kind === "on-box-vm" &&
+          row.backing.hostId === hostId,
+      )?.backing;
+    if (backing === undefined) return false;
+    this.usage.recordExit(backing, event);
+    return true;
+  }
+
+  /** Hub reads this local projection; hosts without a runtime ledger retain their live read. */
+  readObservedComputerState() {
+    this.usage.ensure();
+    if (
+      this.usage.open().length > 0 ||
+      this.ports.backend
+        .describeBackends()
+        .some(
+          (backend) => backend.kind === "local" && backend.status === "online",
+        )
+    )
+      return { state: "running" as const };
+    for (const backing of this.ports.backend.attachedBackends()) {
+      if (backing.kind === "local") continue;
+      const exit = this.usage.exit(backing);
+      if (exit?.code === "scratch_pool_full")
+        return { state: "sleeping" as const, reason: exit.reason };
+    }
+    return { state: "sleeping" as const };
+  }
+
   /** Whether the runtime still runs, and when it stopped if it does not. */
   private async readRuntime(
     runtimeId: string,
@@ -620,7 +701,12 @@ export class FleetLifecycle {
         running: newest && this.ports.backend.state.container?.running === true,
         exitedAt: now,
       };
+    const exit = this.usage.exit(backing);
+    if (exit?.runtimeId === runtimeId)
+      return { running: false, exitedAt: Math.min(now, exit.exitedAt) };
     const state = await this.ports.backend.onBoxVmHost(backing.hostId).state();
+    if (!state.running && state.exit !== null)
+      this.usage.recordExit(backing, { runtimeId, ...state.exit });
     return {
       running: state.running && state.runtimeId === runtimeId,
       exitedAt: Math.min(now, state.exit?.exitedAt ?? now),
@@ -629,15 +715,21 @@ export class FleetLifecycle {
 
   /** Native execution and host slot decisions wait until an idle stop is accounted for. */
   async awaitRuntimeMaintenance(): Promise<void> {
-    while (this.#recycling !== undefined || this.#observing !== undefined) {
+    while (
+      this.#recycling !== undefined ||
+      this.#observing !== undefined ||
+      this.#stopping !== undefined
+    ) {
       const error = await this.#recycling;
       if (error !== undefined) throw error;
       await this.#observing;
+      await this.#stopping;
     }
   }
 
   /** Reconcile durable observations before the host delivers usage facts. */
   async observe(): Promise<HostedBacking[]> {
+    await this.#stopping;
     await this.#recycling;
     if (this.#observing !== undefined) return this.#observing;
     const observing = this.observeRuntimes();

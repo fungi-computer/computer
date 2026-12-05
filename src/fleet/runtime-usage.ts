@@ -1,3 +1,4 @@
+import { onBoxVmExitEventSchema, type OnBoxVmExitEvent } from "../on-box-vm.js";
 import { z } from "zod";
 import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import {
@@ -28,6 +29,9 @@ export class ComputerRuntimeUsage {
 
   ensure(): void {
     this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS hub_computer_runtime_exit (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, reason TEXT NOT NULL, code TEXT, exited_at INTEGER NOT NULL) STRICT",
+    );
+    this.sql.exec(
       "CREATE TABLE IF NOT EXISTS hub_computer_runtime_usage (runtime_id TEXT PRIMARY KEY, backing TEXT NOT NULL, size TEXT NOT NULL CHECK (size IN ('small','default','large')), started_at INTEGER NOT NULL, observed_at INTEGER NOT NULL, ended INTEGER NOT NULL CHECK (ended IN (0,1)), delivered_at INTEGER NOT NULL DEFAULT -1) STRICT",
     );
     this.sql.exec(
@@ -37,6 +41,10 @@ export class ComputerRuntimeUsage {
 
   started(start: ContainerRuntimeStart): void {
     this.ensure();
+    this.sql.exec(
+      "DELETE FROM hub_computer_runtime_exit WHERE backing=?",
+      JSON.stringify(start.backing),
+    );
     this.sql.exec(
       "INSERT OR IGNORE INTO hub_computer_runtime_usage (runtime_id, backing, size, started_at, observed_at, ended) VALUES (?,?,?,?,?,0)",
       start.runtimeId,
@@ -50,6 +58,38 @@ export class ComputerRuntimeUsage {
       start.runtimeId,
       start.startedAt,
     );
+  }
+
+  /** First exit fact stands until the next runtime starts on this backing. */
+  recordExit(backing: HostedBacking, event: OnBoxVmExitEvent): void {
+    this.ensure();
+    this.sql.exec(
+      "INSERT OR IGNORE INTO hub_computer_runtime_exit(backing,runtime_id,reason,code,exited_at) VALUES (?,?,?,?,?)",
+      JSON.stringify(backing),
+      event.runtimeId,
+      event.reason,
+      event.code ?? null,
+      event.exitedAt,
+    );
+  }
+
+  exit(backing: HostedBacking): OnBoxVmExitEvent | null {
+    this.ensure();
+    const row = this.sql
+      .exec(
+        "SELECT runtime_id,reason,code,exited_at FROM hub_computer_runtime_exit WHERE backing=?",
+        JSON.stringify(backing),
+      )
+      .toArray()[0];
+    if (row === undefined) return null;
+    const event = {
+      runtimeId: row.runtime_id,
+      reason: row.reason,
+      exitedAt: row.exited_at,
+    };
+    if (row.code !== null)
+      return onBoxVmExitEventSchema.parse({ ...event, code: row.code });
+    return onBoxVmExitEventSchema.parse(event);
   }
 
   touchActivity(backing: HostedBacking, at: number): void {

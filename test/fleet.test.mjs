@@ -1406,3 +1406,74 @@ test("the owner sees the pool-full cause while the Computer sleeps, and a new ru
     f.database.close();
   }
 });
+
+test("adding durable exit observations preserves seeded usage and activity rows", async () => {
+  const { ComputerRuntimeUsage } = await import("../dist/fleet/index.js");
+  const database = new DatabaseSync(":memory:");
+  try {
+    database.exec(
+      "CREATE TABLE hub_computer_runtime_usage (runtime_id TEXT PRIMARY KEY, backing TEXT NOT NULL, size TEXT NOT NULL CHECK (size IN ('small','default','large')), started_at INTEGER NOT NULL, observed_at INTEGER NOT NULL, ended INTEGER NOT NULL CHECK (ended IN (0,1)), delivered_at INTEGER NOT NULL DEFAULT -1) STRICT",
+    );
+    database.exec(
+      "CREATE TABLE hub_computer_runtime_activity (runtime_id TEXT PRIMARY KEY, last_activity_at INTEGER NOT NULL) STRICT",
+    );
+    const backing = { kind: "on-box-vm", hostId: "lab" };
+    database
+      .prepare("INSERT INTO hub_computer_runtime_usage VALUES (?,?,?,?,?,?,?)")
+      .run(
+        "old-runtime",
+        JSON.stringify(backing),
+        "default",
+        1000,
+        2000,
+        0,
+        1500,
+      );
+    database
+      .prepare("INSERT INTO hub_computer_runtime_activity VALUES (?,?)")
+      .run("old-runtime", 1800);
+    const rows = () => ({
+      usage: database.prepare("SELECT * FROM hub_computer_runtime_usage").all(),
+      activity: database
+        .prepare("SELECT * FROM hub_computer_runtime_activity")
+        .all(),
+    });
+    const before = rows();
+    const usage = new ComputerRuntimeUsage(fromNodeSqlite(database).sql, 60000);
+    usage.ensure();
+    usage.ensure();
+    assert.deepEqual(rows(), before);
+    const event = {
+      runtimeId: "old-runtime",
+      reason: "scratch pressure",
+      code: "scratch_pool_full",
+      exitedAt: 2100,
+    };
+    usage.recordExit(backing, event);
+    const reopened = new ComputerRuntimeUsage(
+      fromNodeSqlite(database).sql,
+      60000,
+    );
+    assert.deepEqual(reopened.exit(backing), event);
+    reopened.recordExit(backing, { ...event, exitedAt: 2200 });
+    assert.deepEqual(reopened.exit(backing), event);
+    assert.deepEqual(rows(), before);
+    assert.match(
+      database
+        .prepare(
+          "EXPLAIN QUERY PLAN SELECT * FROM hub_computer_runtime_exit WHERE backing=?",
+        )
+        .get(JSON.stringify(backing)).detail,
+      /USING INDEX/,
+    );
+    reopened.started({
+      runtimeId: "next-runtime",
+      backing,
+      size: "default",
+      startedAt: 3000,
+    });
+    assert.equal(reopened.exit(backing), null);
+  } finally {
+    database.close();
+  }
+});

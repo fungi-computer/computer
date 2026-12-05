@@ -2794,6 +2794,8 @@ export {
   OnBoxVmUnavailableError,
   onBoxVmPlacement,
   onBoxVmIngress,
+  onBoxVmExitEventSchema,
+  type OnBoxVmExitEvent,
   type OnBoxVmEnv,
   type OnBoxVmOperation,
   type OnBoxVmSshCertificate,

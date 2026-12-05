@@ -55,3 +55,5 @@ export {
   type ComputerCreateEnvironment,
   type ComputerInitializationResult,
 } from "../create-environment.js";
+
+export { onBoxVmExitEventSchema, type OnBoxVmExitEvent } from "../on-box-vm.js";

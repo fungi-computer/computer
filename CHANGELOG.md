@@ -1,5 +1,22 @@
 # @fungi.computer/computer
 
+## 0.23.0
+
+### Minor Changes
+
+- Changes since 0.22.3:
+
+  - feat(computer): report runtime stops through durable lifecycle jobs
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/watchdog@0.1.8
+  - @fungi.computer/seam@0.2.11
+  - @fungi.computer/agar@0.34.2
+  - @fungi.computer/knapsack@0.4.47
+  - @fungi.computer/computer-contract@0.6.24
+
 ## 0.22.3
 
 ### Patch Changes
