@@ -1,5 +1,18 @@
 # @fungi.computer/computer
 
+## 0.24.0
+
+### Minor Changes
+
+- Changes since 0.23.0:
+
+  - feat(shed): read Computer facts and usage through both hosts
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/agar@0.35.0
+
 ## 0.23.0
 
 ### Minor Changes

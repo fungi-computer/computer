@@ -176,3 +176,8 @@ export type ContainerRuntimeStart = Readonly<{
   size: ComputerSize;
   startedAt: number;
 }>;
+
+export {
+  computerSizeResources,
+  platformContainerResources,
+} from "../container/resource-bounds.mjs";
