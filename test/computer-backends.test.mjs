@@ -4,11 +4,36 @@ import { workspaceStream } from "../dist/workspace-stream.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  computerSizeCatalog,
+  computerSizeOrder,
+} from "@fungi.computer/agar/computer-contracts";
+import { computerSizes } from "../container/resource-bounds.mjs";
+import {
   attachedBackendId,
   attachedBackendsSchema,
   describeAttachedBackend,
   routeComputerBackend,
 } from "../dist/computer-backends.js";
+
+test("the sizes people are offered state the resources each size gives", () => {
+  assert.deepEqual(
+    [...computerSizeOrder],
+    ["small", "default", "large"],
+    "the offered order",
+  );
+  for (const id of computerSizeOrder) {
+    assert.equal(computerSizeCatalog[id].vcpus, computerSizes[id].vcpus, id);
+    assert.equal(
+      computerSizeCatalog[id].memoryGib * 1024,
+      computerSizes[id].memoryMib,
+      id,
+    );
+  }
+  assert.deepEqual(
+    Object.keys(computerSizeCatalog).sort(),
+    Object.keys(computerSizes).sort(),
+  );
+});
 
 const container = { kind: "platform-container" };
 const vm = { kind: "on-box-vm", hostId: "hel1" };

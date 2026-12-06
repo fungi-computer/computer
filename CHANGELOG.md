@@ -1,5 +1,18 @@
 # @fungi.computer/computer
 
+## 0.24.1
+
+### Patch Changes
+
+- Changes since 0.24.0:
+
+  - fix(shed): gate New Computer as its own App permission
+
+- Updated dependencies
+  - @fungi.computer/agar@0.36.0
+  - @fungi.computer/knapsack@0.4.48
+  - @fungi.computer/computer-contract@0.6.25
+
 ## 0.24.0
 
 ### Minor Changes
