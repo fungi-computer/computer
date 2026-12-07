@@ -1,5 +1,12 @@
 # @fungi.computer/computer
 
+## 0.24.3
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/computer-contract@0.6.26
+
 ## 0.24.2
 
 ### Patch Changes
