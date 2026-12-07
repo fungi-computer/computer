@@ -19,6 +19,14 @@ import { checkComputerGrant } from "./admission.js";
 import { computerKeepAwake } from "./keep-awake.js";
 import type { ComputerGrant } from "./wire.js";
 
+/** A required save failed; stopping would discard the guest's edits. */
+export class ComputerSaveFailedError extends Error {
+  constructor(cause: unknown) {
+    super("The Computer's files could not be saved.", { cause });
+    this.name = "ComputerSaveFailedError";
+  }
+}
+
 /**
  * The hosted runtime was admitted and its workspace pushed, then it was not
  * running. The name survives a Durable Object RPC, so a caller that only sees
@@ -67,7 +75,10 @@ export type FleetLifecyclePorts = Readonly<{
       pull: (id: string) => Promise<object>;
     }>;
     workspace: () => { push: (id: string) => Promise<number> };
-    syncRecycledWorkspace: (backing: HostedBacking) => Promise<void>;
+    syncRecycledWorkspace: (
+      backing: HostedBacking,
+      runtimeId?: string,
+    ) => Promise<void>;
     attachedBackends: () => readonly AttachedBackend[];
     describeBackends: () => AttachedBackendView[];
     requireHostedRoute: () => { backing: HostedBacking; id: string };
@@ -77,8 +88,80 @@ export type FleetLifecyclePorts = Readonly<{
     /** Whether a command started since `since` is still running on this backend. */
     hasRunningProcesses: (backendId: string, since: number) => boolean;
     vmQueuePosition: (hostId: string) => Promise<number | null>;
+    /** Native Workspace saves follow terminal lifetime, independent of metering. */
+    terminalAttached?: (
+      backing: HostedBacking,
+      runtimeId: () => string | undefined,
+    ) => Readonly<{
+      traffic: () => void;
+      detach: () => void;
+    }>;
   }>;
 }>;
+
+const saveAndStopForBumpSchema = z.strictObject({
+  hostId: z.string().min(1),
+  runtimeId: z.string().min(1),
+  deadlineAt: z.number().int().nonnegative(),
+});
+export type SaveAndStopForBumpInput = z.infer<typeof saveAndStopForBumpSchema>;
+export type SaveAndStopForBumpResult = "stopped" | "superseded" | "expired";
+
+/** Workspace may reconnect during a save, but it may never boot or restart the victim. */
+export type RuntimeSaveLease = Readonly<{
+  runtimeId: string;
+  deadlineAt?: number;
+}>;
+export async function reconnectForSave(
+  host: {
+    state: () => Promise<{ running: boolean; runtimeId: string | null }>;
+  },
+  saves: ReadonlySet<RuntimeSaveLease>,
+  action: "start" | "restart",
+): Promise<{ runtimeId: string }> {
+  if (action === "restart")
+    throw new Error("Workspace save cannot restart a Computer");
+  const current = await host.state();
+  if (
+    !current.running ||
+    current.runtimeId === null ||
+    [...saves].some(
+      (save) =>
+        save.runtimeId !== current.runtimeId ||
+        (save.deadlineAt !== undefined && Date.now() >= save.deadlineAt),
+    )
+  )
+    throw new Error("Computer runtime is no longer available for saving");
+  return { runtimeId: current.runtimeId };
+}
+
+/** Check runtime identity and the caller's deadline before destruction. */
+export async function saveAndStopForBump(
+  raw: SaveAndStopForBumpInput,
+  backend: Pick<
+    FleetLifecyclePorts["backend"],
+    "requireHostedRoute" | "onBoxVmHost" | "syncRecycledWorkspace"
+  >,
+): Promise<SaveAndStopForBumpResult> {
+  const input = saveAndStopForBumpSchema.parse(raw);
+  if (Date.now() >= input.deadlineAt) return "expired";
+  const { backing } = backend.requireHostedRoute();
+  if (backing.kind !== "on-box-vm" || backing.hostId !== input.hostId)
+    return "superseded";
+  const host = backend.onBoxVmHost(input.hostId);
+  const before = await host.state();
+  if (!before.running || before.runtimeId !== input.runtimeId)
+    return "superseded";
+  if (Date.now() >= input.deadlineAt) return "expired";
+  await backend.syncRecycledWorkspace(backing);
+  if (Date.now() >= input.deadlineAt) return "expired";
+  const after = await host.state();
+  if (!after.running || after.runtimeId !== input.runtimeId)
+    return "superseded";
+  if (Date.now() >= input.deadlineAt) return "expired";
+  await host.destroy();
+  return "stopped";
+}
 
 const vmRecycleAfterMs = 23 * 60 * 60 * 1_000;
 const vmRecycleQuietMs = 30_000;
@@ -106,6 +189,108 @@ export class FleetGrantRefused extends Error {
     super("Computer grant refused");
     this.name = "FleetGrantRefused";
   }
+}
+
+/** One transport bridge for host activity and terminal socket lifetime. */
+export function trackComputerResponse(
+  response: Response,
+  options: Readonly<{
+    traffic?: () => void;
+    terminal?:
+      (() => Readonly<{ traffic: () => void; detach: () => void }>) | undefined;
+  }>,
+): Response {
+  const socket = response.webSocket ?? null;
+  if (socket === null && response.body === null) return response;
+  const recordTraffic = () => options.traffic?.();
+  if (socket !== null) {
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    const terminal = options.terminal?.();
+    let attached = terminal !== undefined;
+    const detach = () => {
+      if (!attached) return;
+      attached = false;
+      terminal?.detach();
+    };
+    const close = (event: CloseEvent) => {
+      detach();
+      const code =
+        event.code === 1000 || (event.code >= 3000 && event.code <= 4999)
+          ? event.code
+          : 1000;
+      if (socket.readyState === WebSocket.OPEN)
+        socket.close(code, event.reason);
+      if (server.readyState === WebSocket.OPEN)
+        server.close(code, event.reason);
+    };
+    const fail = () => {
+      detach();
+      if (socket.readyState === WebSocket.OPEN)
+        socket.close(1000, "Terminal transport failed");
+      if (server.readyState === WebSocket.OPEN)
+        server.close(1000, "Terminal transport failed");
+    };
+    socket.addEventListener(
+      "message",
+      (event: { data: string | ArrayBuffer }) => {
+        recordTraffic();
+        terminal?.traffic();
+        server.send(event.data);
+      },
+    );
+    server.addEventListener(
+      "message",
+      (event: { data: string | ArrayBuffer }) => {
+        recordTraffic();
+        terminal?.traffic();
+        socket.send(event.data);
+      },
+    );
+    socket.addEventListener("close", close, { once: true });
+    server.addEventListener("close", close, { once: true });
+    socket.addEventListener("error", fail, { once: true });
+    server.addEventListener("error", fail, { once: true });
+    // Workers delivers binary frames as Blob by default; send accepts bytes.
+    socket.binaryType = "arraybuffer";
+    server.binaryType = "arraybuffer";
+    socket.accept();
+    server.accept();
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+      headers: response.headers,
+    });
+  }
+  const reader = response.body?.getReader();
+  if (reader === undefined) {
+    return response;
+  }
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const result = await reader.read();
+        if (result.done) {
+          controller.close();
+        } else {
+          const chunk = z.instanceof(Uint8Array).parse(result.value);
+          if (chunk.byteLength > 0) recordTraffic();
+          controller.enqueue(chunk);
+        }
+      } catch (cause) {
+        controller.error(cause);
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason);
+    },
+  });
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 }
 
 /** Runtime activity, interval observations and recycling under host-issued grants. */
@@ -191,14 +376,13 @@ export class FleetLifecycle {
     const hosted = this.ports.backend.requireHostedRoute();
     this.usage.ensure();
     if (await this.ports.backend.containerRunning(hosted.backing)) {
-      await this.ports.backend.syncRecycledWorkspace(hosted.backing);
       await this.destroyRuntime(
         hosted.backing,
         "Computer stopped by its owner",
       );
       this.ports.backend.endedByIdleSleep(attachedBackendId(hosted.backing));
     }
-    await this.observeOpenRuntimes();
+    await this.observeOpenRuntimes(false);
     return { state: "sleeping" };
   }
 
@@ -301,113 +485,48 @@ export class FleetLifecycle {
       }
     }
   }
+  /** The runtime the usage ledger holds open for this backend, if any. */
+  openRuntimeId(backing: HostedBacking): string | undefined {
+    return this.usage
+      .open()
+      .find(
+        (row) => attachedBackendId(row.backing) === attachedBackendId(backing),
+      )?.runtimeId;
+  }
+
   /** Transport traffic advances activity; an idle open connection does not. */
   trackResponse(
     backing: HostedBacking,
     response: Response,
     options: Readonly<{ terminal?: boolean }> = {},
   ): Response {
-    const socket = response.webSocket ?? null;
-    if (socket === null && response.body === null) return response;
     let lastRecordedAt = Date.now();
-    const recordTraffic = () => {
-      const now = Date.now();
-      if (now - lastRecordedAt < 30_000) return;
-      lastRecordedAt = now;
-      this.#lastHostedActivity = now;
-      this.usage.touchActivity(backing, now);
-    };
-    if (socket !== null) {
-      const pair = new WebSocketPair();
-      const client = pair[0];
-      const server = pair[1];
-      // Only a person's terminal is attached. A preview or App socket (a dev
-      // server's live reload in a forgotten tab) does not hold the Computer up.
-      let attached = options.terminal === true;
-      const detach = () => {
-        if (!attached) return;
-        attached = false;
-        this.#openSockets--;
-        // The idle window starts when the person leaves.
+    return trackComputerResponse(response, {
+      traffic: () => {
         const now = Date.now();
+        if (now - lastRecordedAt < 30_000) return;
+        lastRecordedAt = now;
         this.#lastHostedActivity = now;
         this.usage.touchActivity(backing, now);
-      };
-      const close = (event: CloseEvent) => {
-        detach();
-        const code =
-          event.code === 1000 || (event.code >= 3000 && event.code <= 4999)
-            ? event.code
-            : 1000;
-        if (socket.readyState === WebSocket.OPEN)
-          socket.close(code, event.reason);
-        if (server.readyState === WebSocket.OPEN)
-          server.close(code, event.reason);
-      };
-      const fail = () => {
-        detach();
-        if (socket.readyState === WebSocket.OPEN)
-          socket.close(1000, "Terminal transport failed");
-        if (server.readyState === WebSocket.OPEN)
-          server.close(1000, "Terminal transport failed");
-      };
-      socket.addEventListener(
-        "message",
-        (event: { data: string | ArrayBuffer }) => {
-          recordTraffic();
-          server.send(event.data);
-        },
-      );
-      server.addEventListener(
-        "message",
-        (event: { data: string | ArrayBuffer }) => {
-          recordTraffic();
-          socket.send(event.data);
-        },
-      );
-      socket.addEventListener("close", close, { once: true });
-      server.addEventListener("close", close, { once: true });
-      socket.addEventListener("error", fail, { once: true });
-      server.addEventListener("error", fail, { once: true });
-      // Workers delivers binary frames as Blob by default; send accepts bytes.
-      socket.binaryType = "arraybuffer";
-      server.binaryType = "arraybuffer";
-      socket.accept();
-      server.accept();
-      if (attached) this.#openSockets++;
-      return new Response(null, {
-        status: 101,
-        webSocket: client,
-        headers: response.headers,
-      });
-    }
-    const reader = response.body?.getReader();
-    if (reader === undefined) {
-      return response;
-    }
-    const body = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        try {
-          const result = await reader.read();
-          if (result.done) {
-            controller.close();
-          } else {
-            const chunk = z.instanceof(Uint8Array).parse(result.value);
-            if (chunk.byteLength > 0) recordTraffic();
-            controller.enqueue(chunk);
+      },
+      terminal: options.terminal
+        ? () => {
+            this.#openSockets++;
+            const sync = this.ports.backend.terminalAttached?.(backing, () =>
+              this.openRuntimeId(backing),
+            );
+            return {
+              traffic: () => sync?.traffic(),
+              detach: () => {
+                this.#openSockets--;
+                const now = Date.now();
+                this.#lastHostedActivity = now;
+                this.usage.touchActivity(backing, now);
+                sync?.detach();
+              },
+            };
           }
-        } catch (cause) {
-          controller.error(cause);
-        }
-      },
-      async cancel(reason) {
-        await reader.cancel(reason);
-      },
-    });
-    return new Response(body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
+        : undefined,
     });
   }
 
@@ -421,13 +540,6 @@ export class FleetLifecycle {
   async armRuntimeWatch(due: number): Promise<void> {
     const alarm = await this.ports.storage.getAlarm();
     if (alarm === null || alarm > due) await this.ports.storage.setAlarm(due);
-  }
-
-  async syncRecycledWorkspace(backing: HostedBacking): Promise<void> {
-    const workspace = await this.ports.backend.readyWorkspace();
-    const id = attachedBackendId(backing);
-    await workspace.push(id);
-    await workspace.pull(id);
   }
 
   private async finishVmRecycle(): Promise<void> {
@@ -562,6 +674,7 @@ export class FleetLifecycle {
     runtimeId: string,
     backing: HostedBacking,
     newest: boolean,
+    allowIdleSleep: boolean,
   ): Promise<{ running: boolean; at: number }> {
     const now = Date.now();
     const { running, exitedAt } = await this.readRuntime(
@@ -583,6 +696,7 @@ export class FleetLifecycle {
     )
       this.usage.touchActivity(backing, now);
     if (
+      allowIdleSleep &&
       running &&
       !this.hasPendingOperations &&
       this.sleepDue(runtimeId, now) &&
@@ -596,7 +710,6 @@ export class FleetLifecycle {
         // Save the files before the runtime goes: a failed save keeps it up.
         // A write made directly on the VM (SSH, a served port) between this
         // save and the destroy is lost: an accepted, save-length window.
-        await this.ports.backend.syncRecycledWorkspace(backing);
         await this.destroyRuntime(backing, "Computer idle timeout");
         this.#idleStopFailures.delete(runtimeId);
       } catch (cause) {
@@ -641,7 +754,6 @@ export class FleetLifecycle {
       !(await this.quietOnHost(row.backing, now))
     )
       return;
-    await this.ports.backend.syncRecycledWorkspace(row.backing);
     await this.destroyRuntime(row.backing, "Computer idle timeout");
     this.ports.backend.endedByIdleSleep(attachedBackendId(row.backing));
     this.usage.observe(runtimeId, {
@@ -780,7 +892,9 @@ export class FleetLifecycle {
     );
   }
 
-  private async observeOpenRuntimes(): Promise<HostedBacking[]> {
+  private async observeOpenRuntimes(
+    allowIdleSleep = true,
+  ): Promise<HostedBacking[]> {
     const open = this.usage.open();
     const runningBackings: HostedBacking[] = [];
     for (const [index, row] of open.entries()) {
@@ -788,6 +902,7 @@ export class FleetLifecycle {
         row.runtimeId,
         row.backing,
         index === 0,
+        allowIdleSleep,
       );
       if (observed.running) runningBackings.push(row.backing);
       this.usage.observe(row.runtimeId, observed);
@@ -804,28 +919,98 @@ export class FleetLifecycle {
   /** Stop requested backends; failures remain host-readable observations. */
   async stop(runningBackings: readonly HostedBacking[]): Promise<void> {
     const stopped = await Promise.allSettled(
-      runningBackings.map((backing) => this.destroyRuntime(backing)),
+      runningBackings.map((backing) =>
+        this.destroyRuntime(
+          backing,
+          "Computer usage delivery unavailable",
+          "best-effort",
+        ),
+      ),
     );
     if (stopped.some((result) => result.status === "rejected"))
       this.diagnostic("computer_usage_stop_failed", "usage_stop");
+    await this.observeOpenRuntimes(false);
   }
 
   /** Stop all known runtimes and report any still running. */
   async stopAll(reason: string): Promise<HostedBacking[]> {
     this.usage.ensure();
     const backings = this.usage.open().map(({ backing }) => backing);
-    await Promise.all(backings.map((backing) => this.destroyRuntime(backing)));
+    await Promise.all(
+      backings.map((backing) =>
+        this.destroyRuntime(backing, reason, "best-effort"),
+      ),
+    );
     if (
       this.ports.backend.state.container?.running === true &&
       backings.length === 0
     )
-      await this.ports.backend.state.container.destroy(new Error(reason));
-    return this.observeOpenRuntimes();
+      await this.destroyRuntime(
+        { kind: "platform-container" },
+        reason,
+        "best-effort",
+      );
+    return this.observeOpenRuntimes(false);
+  }
+  private async saveBeforeEnforcementStop(
+    backing: HostedBacking,
+    runtimeId: string | undefined,
+  ): Promise<{ saved: true } | { saved: false; cause: unknown }> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.ports.backend.syncRecycledWorkspace(backing, runtimeId),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new DOMException(
+                "Computer enforcement save timed out after 10000 ms",
+                "TimeoutError",
+              ),
+            );
+          }, 10_000);
+        }),
+      ]);
+      return { saved: true };
+    } catch (cause) {
+      return { saved: false, cause };
+    } finally {
+      clearTimeout(timer);
+    }
   }
   private async destroyRuntime(
     backing: HostedBacking,
-    reason = "Computer usage delivery unavailable",
+    reason: string,
+    save: "required" | "best-effort" = "required",
   ): Promise<void> {
+    // Never connect/sync a sleeping runtime merely to stop it again.
+    const running =
+      backing.kind === "on-box-vm"
+        ? (await this.ports.backend.onBoxVmHost(backing.hostId).state()).running
+        : this.ports.backend.state.container?.running === true;
+    if (running) {
+      const runtimeId = this.usage
+        .open()
+        .find(
+          (row) =>
+            attachedBackendId(row.backing) === attachedBackendId(backing),
+        )?.runtimeId;
+      if (save === "required") {
+        try {
+          await this.ports.backend.syncRecycledWorkspace(backing, runtimeId);
+        } catch (cause) {
+          throw new ComputerSaveFailedError(cause);
+        }
+      } else {
+        const result = await this.saveBeforeEnforcementStop(backing, runtimeId);
+        if (!result.saved)
+          this.diagnostic(
+            "computer_enforcement_save_lost",
+            reason,
+            result.cause,
+          );
+      }
+    }
     if (backing.kind === "on-box-vm") {
       await this.ports.backend.onBoxVmHost(backing.hostId).destroy();
       return;

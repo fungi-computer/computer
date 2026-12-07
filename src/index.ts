@@ -1,3 +1,16 @@
+import { rememberRuntimeId, TerminalSync } from "./terminal-sync.js";
+import {
+  trackComputerResponse,
+  reconnectForSave,
+  type RuntimeSaveLease,
+  saveAndStopForBump as saveHostedRuntimeForBump,
+  type SaveAndStopForBumpInput,
+  type SaveAndStopForBumpResult,
+} from "./fleet/lifecycle.js";
+export type {
+  SaveAndStopForBumpInput,
+  SaveAndStopForBumpResult,
+} from "./fleet/lifecycle.js";
 import { boundExecStream } from "./exec-output.js";
 import {
   createComputerEnvironment,
@@ -208,13 +221,6 @@ const computerBinding = "COMPUTER";
 const utf8 = new TextEncoder();
 const terminalDefaultCols = 80;
 const terminalDefaultRows = 24;
-/** How often an attached terminal's container changes reach the Workspace. */
-const terminalSyncIntervalMs = 3_000;
-const terminalSessionsSchema = z.lazy(() =>
-  z.strictObject({
-    attached: z.number().int().nonnegative(),
-  }),
-);
 async function sha256(value: string): Promise<string> {
   const bytes = new TextEncoder().encode(value);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -519,6 +525,9 @@ const vmUpgradePath = /^\/__vm\/([a-z0-9][a-z0-9-]{0,62})(\/ws)$/;
  * leaving changes status, not the set, and rebuilds nothing.
  */
 class ContainerComputer extends ContainerComputerBase {
+  readonly #runtimeIds = new Map<string, string>();
+  readonly #runtimeSaves = new Map<string, Set<RuntimeSaveLease>>();
+
   readonly #onBoxVms = new Map<string, OnBoxVmContainerHost>();
   #generation: WorkspaceGeneration | undefined;
   readonly #rootedWorkspaces = new WeakSet<Workspace>();
@@ -735,6 +744,71 @@ class ContainerComputer extends ContainerComputerBase {
     );
   }
 
+  /** The runtime this Computer has seen start on a backend, if it still remembers one. */
+  protected knownRuntimeId(backing: HostedBacking): string | undefined {
+    return this.#runtimeIds.get(attachedBackendId(backing));
+  }
+
+  /** Save live terminal edits without booting a stopped backend. */
+  protected async saveTerminalWorkspace(
+    backing: HostedBacking,
+    runtimeId?: string,
+  ): Promise<void> {
+    const id = attachedBackendId(backing);
+    // Fleet retains the platform generation across DO reconstruction; the
+    // in-memory start callback alone cannot identify an already-running VM.
+    rememberRuntimeId(this.#runtimeIds, id, backing, runtimeId);
+    const current = await this.#runningRuntime(backing);
+    if (!current.running) return;
+    if (current.runtimeId === null)
+      throw new Error(
+        "Cannot save a running Computer without its runtime identity",
+      );
+    const saves = this.#runtimeSaves.get(id) ?? new Set<RuntimeSaveLease>();
+    const lease = { runtimeId: current.runtimeId };
+    saves.add(lease);
+    this.#runtimeSaves.set(id, saves);
+    try {
+      const workspace = await this.readyWorkspace();
+      await workspace.push(id);
+      await workspace.pull(id);
+    } finally {
+      saves.delete(lease);
+      if (saves.size === 0) this.#runtimeSaves.delete(id);
+    }
+  }
+
+  async #runningRuntime(
+    backing: HostedBacking,
+  ): Promise<{ running: boolean; runtimeId: string | null }> {
+    if (backing.kind === "on-box-vm")
+      return await this.onBoxVmHost(backing.hostId).state();
+    return {
+      running: this.state.container?.running === true,
+      runtimeId: this.#runtimeIds.get(attachedBackendId(backing)) ?? null,
+    };
+  }
+
+  /** Execute inside the host's durable job; never enqueue another job here. */
+  protected async saveAndStopForBump(
+    input: SaveAndStopForBumpInput,
+  ): Promise<SaveAndStopForBumpResult> {
+    const id = attachedBackendId({ kind: "on-box-vm", hostId: input.hostId });
+    const saves = this.#runtimeSaves.get(id) ?? new Set<RuntimeSaveLease>();
+    saves.add(input);
+    this.#runtimeSaves.set(id, saves);
+    try {
+      return await saveHostedRuntimeForBump(input, {
+        requireHostedRoute: () => this.requireHostedRoute(),
+        onBoxVmHost: (hostId) => this.onBoxVmHost(hostId),
+        syncRecycledWorkspace: (backing) => this.saveTerminalWorkspace(backing),
+      });
+    } finally {
+      saves.delete(input);
+      if (saves.size === 0) this.#runtimeSaves.delete(id);
+    }
+  }
+
   /** The metered container host behind one hosted backend. */
   protected hostedContainerHost(
     backing: HostedBacking,
@@ -748,10 +822,20 @@ class ContainerComputer extends ContainerComputerBase {
       backing,
       () => this.computerSize(),
       (start) => {
+        this.#runtimeIds.set(attachedBackendId(backing), start.runtimeId);
         this.containerRuntimeStarted(start);
         this.hostedRuntimeStarted(start.backing);
       },
       () => this.creationEnvironment().plain(),
+      (action) => {
+        const saves = this.#runtimeSaves.get(attachedBackendId(backing));
+        if (saves === undefined || saves.size === 0) return undefined;
+        return reconnectForSave(
+          { state: () => this.#runningRuntime(backing) },
+          saves,
+          action,
+        );
+      },
     );
   }
 
@@ -1073,7 +1157,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   #executionRecord: ComputerExecutionLifecycle | undefined;
   #vaultReferenceRecord: ComputerVaultReferences | undefined;
   readonly #processStarts = new Map<string, PendingProcessStart>();
-  #terminalSync: Promise<void> | undefined;
+  readonly #terminalSync = new Map<string, TerminalSync>();
 
   #serviceRecord: ComputerServiceInventory | undefined;
   #servicesApplied: Promise<void> = Promise.resolve();
@@ -1693,37 +1777,29 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     });
   }
 
-  /** One loop per Computer while any terminal socket is attached. */
-  #startTerminalSync(backing: HostedBacking): void {
-    if (this.#terminalSync !== undefined) return;
-    this.#terminalSync = this.#terminalSyncLoop(backing).finally(() => {
-      this.#terminalSync = undefined;
-    });
-    this.state.waitUntil(this.#terminalSync);
-  }
-
-  async #terminalSyncLoop(backing: HostedBacking): Promise<void> {
-    for (;;) {
-      await new Promise((resolve) =>
-        setTimeout(resolve, terminalSyncIntervalMs),
+  /** A shared save cadence for every terminal or SSH socket on this backend. */
+  protected terminalAttached(
+    backing: HostedBacking,
+    runtimeId?: () => string | undefined,
+  ): Readonly<{
+    traffic: () => void;
+    detach: () => void;
+  }> {
+    const id = attachedBackendId(backing);
+    let sync = this.#terminalSync.get(id);
+    if (sync === undefined) {
+      sync = new TerminalSync(
+        // Async, so a throw from the getter lands in TerminalSync like any save failure.
+        async () => {
+          await this.saveTerminalWorkspace(backing, runtimeId?.());
+        },
+        (work) => {
+          this.state.waitUntil(work);
+        },
       );
-      try {
-        if (!(await this.containerRunning(backing))) return;
-        const response = await this.hostedContainerHost(backing)
-          .port(computerTerminalPort)
-          .fetch(new Request("http://localhost/sessions"));
-        if (!response.ok) return;
-        const { attached } = terminalSessionsSchema.parse(
-          await response.json(),
-        );
-        if (attached === 0) return;
-      } catch (cause) {
-        console.error("Computer terminal sync probe failed", cause);
-        return;
-      }
-      await this.#syncRunningHosted("push");
-      await this.#syncRunningHosted("pull");
+      this.#terminalSync.set(id, sync);
     }
+    return sync.attach();
   }
 
   getCapabilities() {
@@ -2703,7 +2779,6 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
           .port(computerTerminalPort)
           .fetch(new Request(url, request)),
       );
-      if (response.status === 101) this.#startTerminalSync(hosted.backing);
       return response;
     } catch (cause) {
       console.error("Computer runtime operation failed", cause);
@@ -2723,11 +2798,14 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   }
 
   /** The terminal's upgrade: a person is attached for as long as it stays open. */
-  protected withTerminalResponse(
+  protected async withTerminalResponse(
     backing: HostedBacking,
     run: () => Promise<Response>,
   ): Promise<Response> {
-    return this.withHostedResponse(backing, run);
+    return trackComputerResponse(await this.withHostedResponse(backing, run), {
+      terminal: () =>
+        this.terminalAttached(backing, () => this.knownRuntimeId(backing)),
+    });
   }
 
   /** Host-owned display labels only; never credentials or provider URLs. */

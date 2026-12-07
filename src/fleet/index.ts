@@ -24,7 +24,10 @@ export {
   type LocalBackendDetachInput,
 } from "./wire.js";
 export { ComputerRuntimeUsage } from "./runtime-usage.js";
-export { ComputerStartDisconnectedError } from "./lifecycle.js";
+export {
+  ComputerStartDisconnectedError,
+  ComputerSaveFailedError,
+} from "./lifecycle.js";
 export { computerKeepAwake } from "./keep-awake.js";
 export {
   computerUsageIntervalSchema,

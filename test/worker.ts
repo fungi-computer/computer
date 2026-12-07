@@ -44,6 +44,8 @@ import {
   type ProcessRuntime,
 } from "../src/process-inventory.js";
 
+import { FleetLifecycle } from "../src/fleet/lifecycle.js";
+
 export { WorkspaceProxy, WorkspaceServiceProxy };
 
 export type AssertTrue<Value extends true> = Value;
@@ -907,6 +909,35 @@ export class ComputerDO extends NativeComputerDO {
         ),
       );
     }
+    if (url.pathname === "/test-container-stop" && request.method === "POST") {
+      // Exercise the real fleet stop and native Workspace against the proof guest.
+      const fleet: FleetLifecycle = new FleetLifecycle({
+        storage: this.state.storage,
+        alarm: this.state,
+        computerId: this.state.id.toString(),
+        runtimeWatchMs: undefined,
+        backend: {
+          state: this.state,
+          onBoxVmHost: (hostId) => this.onBoxVmHost(hostId),
+          hostedContainerHost: (backing) => this.hostedContainerHost(backing),
+          readyWorkspace: () => this.readyWorkspace(),
+          workspace: () => this.workspace(),
+          syncRecycledWorkspace: (backing, runtimeId) =>
+            this.saveTerminalWorkspace(backing, runtimeId),
+          attachedBackends: () => this.attachedBackends(),
+          describeBackends: () => this.describeBackends(),
+          requireHostedRoute: () => this.requireHostedRoute(),
+          containerRunning: (backing) => this.containerRunning(backing),
+          endedByIdleSleep: (backendId) => {
+            this.endedByIdleSleep(backendId);
+          },
+          hasRunningProcesses: (backendId, since) =>
+            this.hasRunningProcesses(backendId, since),
+          vmQueuePosition: () => Promise.resolve(null),
+        },
+      });
+      return Response.json(await fleet.stopHostedComputer());
+    }
     // Declared-services proofs end a runtime to prove the next wake.
     if (
       url.pathname === "/test-container-destroy" &&
@@ -1249,7 +1280,10 @@ export default {
         new Request(new URL("/test-process-start", request.url), request),
       );
     }
-    if (url.pathname === "/host-container-destroy") {
+    if (
+      url.pathname === "/host-container-destroy" ||
+      url.pathname === "/host-container-stop"
+    ) {
       // SAFETY: the fixture's named DO binding reaches its test-only protected host seam.
       const stub = computer as ComputerRpc & {
         fetch: (request: Request) => Promise<Response>;

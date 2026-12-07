@@ -26,6 +26,9 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
     size: () => ComputerSize,
     started: (start: ContainerRuntimeStart) => void,
     environment: () => Readonly<Record<string, string>> = () => ({}),
+    private readonly reconnectOnly?: (
+      action: "start" | "restart",
+    ) => Promise<{ runtimeId: string }> | undefined,
   ) {
     this.#host = host;
     this.#backing = backing;
@@ -46,12 +49,16 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
   }
 
   start(env: Record<string, string>, enableInternet: boolean) {
+    const reconnect = this.reconnectOnly?.("start");
+    if (reconnect !== undefined) return reconnect;
     return this.#report(
       this.#host.start({ ...this.#environment(), ...env }, enableInternet),
     );
   }
 
   restart(env: Record<string, string>, enableInternet: boolean) {
+    const reconnect = this.reconnectOnly?.("restart");
+    if (reconnect !== undefined) return reconnect;
     return this.#report(
       this.#host.restart({ ...this.#environment(), ...env }, enableInternet),
     );

@@ -787,6 +787,7 @@ test("a recycling restart stays pending across stop readback until its late boot
             current = { running: false, runtimeId: null, exit: null };
           },
         }),
+        containerRunning: async () => current.running,
         syncRecycledWorkspace: async () => undefined,
         hostedContainerHost: () => ({
           restart: async () => {
@@ -925,7 +926,12 @@ const hostGrant = (computerId) => ({
 function idleFleet(
   t,
   FleetLifecycle,
-  { vm, beforeStop = () => Promise.resolve(), backend = {} },
+  {
+    vm,
+    beforeStop = () => Promise.resolve(),
+    backend = {},
+    destroyKeepsRunning = false,
+  },
 ) {
   const clock = { now: 1_000_000 };
   t.mock.method(Date, "now", () => clock.now);
@@ -940,7 +946,7 @@ function idleFleet(
   const stop = async (reason) => {
     await beforeStop();
     destroyed.push(reason);
-    runtime.running = false;
+    runtime.running = destroyKeepsRunning;
     runtime.exit = { reason, exitedAt: clock.now };
   };
   const fleet = new FleetLifecycle({
@@ -952,7 +958,8 @@ function idleFleet(
     alarm: { waitUntil: () => undefined },
     computerId: "sleeper",
     backend: {
-      // The idle stop saves the files first; a test that cares overrides this.
+      containerRunning: async () => runtime.running,
+      // Every stop saves the files first; a test that cares overrides this.
       syncRecycledWorkspace: async (stopping) => {
         saved.push(stopping);
       },
@@ -1232,6 +1239,161 @@ test("the owner's Stop syncs the workspace home, ends the runtime and closes the
   }
 });
 
+for (const vm of [false, true]) {
+  test(`owner Stop preserves the running ${vm ? "VM" : "platform"} when saving rejects`, async (t) => {
+    const { FleetLifecycle } = await import("../dist/fleet/index.js");
+    const failure = new Error("Workspace unavailable");
+    const fixture = idleFleet(t, FleetLifecycle, {
+      vm,
+      backend: {
+        requireHostedRoute: () => ({ backing: fixture.backing, id: "hosted" }),
+        syncRecycledWorkspace: () => Promise.reject(failure),
+      },
+    });
+    try {
+      fixture.fleet.takeFacts();
+      await assert.rejects(fixture.fleet.stopHostedComputer(), {
+        name: "ComputerSaveFailedError",
+        cause: failure,
+      });
+      assert.equal(fixture.runtime.running, true);
+      assert.deepEqual(fixture.destroyed, []);
+      assert.equal(
+        fixture.fleet
+          .takeFacts()
+          .some((fact) => fact.kind === "reservation.release"),
+        false,
+      );
+    } finally {
+      fixture.database.close();
+    }
+  });
+}
+
+test("enforcement confirmation does not begin another idle save while destruction is settling", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  let saves = 0;
+  const fixture = idleFleet(t, FleetLifecycle, {
+    vm: false,
+    destroyKeepsRunning: true,
+    backend: {
+      syncRecycledWorkspace: async () => {
+        saves++;
+        throw new Error("guest refused pull");
+      },
+    },
+  });
+  try {
+    fixture.clock.now += sleepWindow + minute;
+    fixture.fleet.takeFacts();
+    assert.deepEqual(await fixture.fleet.stopAll("Team suspension"), [
+      fixture.backing,
+    ]);
+    assert.equal(saves, 1);
+    assert.equal(fixture.destroyed.length, 1);
+    assert.equal(
+      fixture.fleet
+        .takeFacts()
+        .some((fact) => fact.kind === "reservation.release"),
+      false,
+    );
+  } finally {
+    fixture.database.close();
+  }
+});
+
+for (const mode of ["usage", "suspension", "erasure"]) {
+  for (const failure of ["rejecting", "hanging"]) {
+    for (const vm of [false, true]) {
+      test(`${mode} enforcement destroys and releases after a ${failure} save (${vm ? "VM" : "platform"})`, async (t) => {
+        const { FleetLifecycle } = await import("../dist/fleet/index.js");
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        const lostSave = new Error("guest refused Workspace pull");
+        const pending = Promise.withResolvers();
+        const { fleet, backing, runtime, database } = idleFleet(
+          t,
+          FleetLifecycle,
+          {
+            vm,
+            backend: {
+              syncRecycledWorkspace: () =>
+                failure === "rejecting"
+                  ? Promise.reject(lostSave)
+                  : pending.promise,
+            },
+          },
+        );
+        try {
+          fleet.takeFacts();
+          // Erasure uses the same suspension stop path in ComputerDO.eraseForTeam.
+          const stopped =
+            mode === "usage"
+              ? fleet.stop([backing])
+              : fleet.stopAll("Team suspension");
+          await setImmediate();
+          if (failure === "hanging") {
+            t.mock.timers.tick(9_999);
+            await setImmediate();
+            assert.equal(runtime.running, true);
+            t.mock.timers.tick(1);
+            await setImmediate();
+          }
+          assert.equal(runtime.running, false);
+          await stopped;
+          const facts = fleet.takeFacts();
+          assert.ok(facts.some((fact) => fact.kind === "reservation.release"));
+          const diagnostic = facts.find(
+            (fact) =>
+              fact.kind === "diagnostic" &&
+              fact.event === "computer_enforcement_save_lost",
+          );
+          assert.ok(diagnostic);
+          if (failure === "rejecting") assert.equal(diagnostic.cause, lostSave);
+          else
+            assert.match(
+              diagnostic.cause.message,
+              /save timed out after 10000 ms/,
+            );
+          // A late guest failure is consumed, not an unhandled rejection.
+          if (failure === "hanging") pending.reject(lostSave);
+          await setImmediate();
+          assert.equal(runtime.running, false);
+        } finally {
+          database.close();
+        }
+      });
+    }
+  }
+}
+
+for (const mode of ["usage", "suspension"]) {
+  test(`${mode} stop saves the last terminal edit before destroying the runtime`, async (t) => {
+    const { FleetLifecycle } = await import("../dist/fleet/index.js");
+    let guestFile = "last terminal edit";
+    let workspaceFile;
+    const { fleet, backing, runtime, database } = idleFleet(t, FleetLifecycle, {
+      vm: true,
+      backend: {
+        containerRunning: async () => runtime.running,
+        syncRecycledWorkspace: async () => {
+          workspaceFile = guestFile;
+        },
+      },
+      beforeStop: async () => {
+        guestFile = undefined;
+      },
+    });
+    try {
+      if (mode === "usage") await fleet.stop([backing]);
+      else await fleet.stopAll("Team suspension");
+      assert.equal(runtime.running, false);
+      assert.equal(workspaceFile, "last terminal edit");
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("terminal and preview traffic count as on-box VM activity", async (t) => {
   const { FleetLifecycle } = await import("../dist/fleet/index.js");
   const { clock, database, backing, destroyed, fleet, interval } = idleFleet(
@@ -1260,6 +1422,23 @@ test("terminal and preview traffic count as on-box VM activity", async (t) => {
     await fleet.observe();
     assert.equal(destroyed.length, 1);
     assert.equal(interval().observedAt, lastActivity);
+  } finally {
+    database.close();
+  }
+});
+
+test("a terminal save is given the usage ledger's runtime identity for its backend", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const { database, backing, fleet, runtime } = idleFleet(t, FleetLifecycle, {
+    vm: false,
+  });
+  try {
+    // A rebuilt DO has only the ledger to say which runtime is running.
+    assert.equal(fleet.openRuntimeId(backing), runtime.runtimeId);
+    assert.equal(
+      fleet.openRuntimeId({ kind: "on-box-vm", hostId: "other" }),
+      undefined,
+    );
   } finally {
     database.close();
   }
@@ -1407,6 +1586,177 @@ test("the owner sees the pool-full cause while the Computer sleeps, and a new ru
   }
 });
 
+test("bump execution preserves the last edit and refuses expired or superseded work", async (t) => {
+  const { saveAndStopForBump } = await import("../dist/fleet/lifecycle.js");
+  for (const scenario of [
+    "saved",
+    "wrong-host",
+    "stale",
+    "expired",
+    "late-save",
+    "replaced",
+    "save-failed",
+  ]) {
+    await t.test(scenario, async () => {
+      let now = 1_000;
+      const clock = t.mock.method(Date, "now", () => now);
+      let guestFile = "last pooled terminal edit";
+      let workspaceFile;
+      let runtimeId = scenario === "stale" ? "replacement" : "victim";
+      let saves = 0;
+      let destroys = 0;
+      const input = {
+        hostId: scenario === "wrong-host" ? "another-host" : "host-one",
+        runtimeId: "victim",
+        deadlineAt: scenario === "expired" ? now : now + 10_000,
+      };
+      const backend = {
+        requireHostedRoute: () => ({
+          id: "hosted",
+          backing: { kind: "on-box-vm", hostId: "host-one" },
+        }),
+        onBoxVmHost: () => ({
+          state: async () => ({ running: true, runtimeId }),
+          destroy: async () => {
+            destroys++;
+            guestFile = undefined;
+          },
+        }),
+        syncRecycledWorkspace: async () => {
+          saves++;
+          await setImmediate();
+          if (scenario === "save-failed")
+            throw new Error("Workspace unavailable");
+          workspaceFile = guestFile;
+          if (scenario === "late-save") now += 10_000;
+          if (scenario === "replaced") runtimeId = "replacement";
+        },
+      };
+      try {
+        if (scenario === "save-failed") {
+          await assert.rejects(
+            saveAndStopForBump(input, backend),
+            /Workspace unavailable/,
+          );
+        } else {
+          const result = await saveAndStopForBump(input, backend);
+          assert.equal(
+            result,
+            scenario === "saved"
+              ? "stopped"
+              : ["expired", "late-save"].includes(scenario)
+                ? "expired"
+                : "superseded",
+          );
+        }
+        assert.equal(destroys, scenario === "saved" ? 1 : 0);
+        if (scenario === "saved")
+          assert.equal(workspaceFile, "last pooled terminal edit");
+        if (["wrong-host", "stale", "expired"].includes(scenario))
+          assert.equal(saves, 0);
+      } finally {
+        clock.mock.restore();
+      }
+    });
+  }
+});
+
+test("a timed-out bump save cannot boot the victim again when Workspace reconnects", async (t) => {
+  const { saveAndStopForBump, reconnectForSave } =
+    await import("../dist/fleet/lifecycle.js");
+  const { MeteredContainerHost } =
+    await import("../dist/metered-container-host.js");
+  let now = 1_000;
+  t.mock.method(Date, "now", () => now);
+  let running = true;
+  let boots = 0;
+  const waiting = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const input = { hostId: "host-one", runtimeId: "victim", deadlineAt: 11_000 };
+  const host = {
+    state: async () => ({ running, runtimeId: running ? "victim" : null }),
+    destroy: async () => {
+      running = false;
+    },
+    start: async () => {
+      boots++;
+      running = true;
+      return { runtimeId: "replacement" };
+    },
+    restart: async () => {
+      boots++;
+      running = true;
+      return { runtimeId: "replacement" };
+    },
+  };
+  const saves = new Set([input]);
+  const metered = new MeteredContainerHost(
+    host,
+    { kind: "on-box-vm", hostId: "host-one" },
+    () => "default",
+    () => assert.fail("a save must not report a new runtime"),
+    () => ({}),
+    (action) => reconnectForSave(host, saves, action),
+  );
+  // A reconstructed owner can reconnect to the live victim without starting it.
+  assert.deepEqual(await metered.start({}, false), { runtimeId: "victim" });
+  await assert.rejects(metered.restart({}, false), /cannot restart/);
+  const save = saveAndStopForBump(input, {
+    requireHostedRoute: () => ({
+      id: "hosted",
+      backing: { kind: "on-box-vm", hostId: "host-one" },
+    }),
+    onBoxVmHost: () => host,
+    syncRecycledWorkspace: async () => {
+      waiting.resolve();
+      await resume.promise;
+      // The maintained Workspace reconnects through this start seam on transport loss.
+      await metered.start({}, false);
+    },
+  });
+  await waiting.promise;
+  now = input.deadlineAt;
+  await host.destroy();
+  resume.resolve();
+  await assert.rejects(save, /no longer available/);
+  assert.equal(boots, 0);
+  assert.equal(running, false);
+});
+
+test("a terminal save reconnect never boots a runtime stopped during its pull", async () => {
+  const { reconnectForSave } = await import("../dist/fleet/lifecycle.js");
+  const { MeteredContainerHost } =
+    await import("../dist/metered-container-host.js");
+  let running = true;
+  let boots = 0;
+  const host = {
+    state: async () => ({ running, runtimeId: "terminal-runtime" }),
+    start: async () => {
+      boots++;
+      return { runtimeId: "replacement" };
+    },
+    restart: async () => {
+      boots++;
+      return { runtimeId: "replacement" };
+    },
+  };
+  const lease = new Set([{ runtimeId: "terminal-runtime" }]);
+  const metered = new MeteredContainerHost(
+    host,
+    { kind: "platform-container" },
+    () => "default",
+    () => assert.fail("a save must not report a new runtime"),
+    () => ({}),
+    (action) => reconnectForSave(host, lease, action),
+  );
+  assert.deepEqual(await metered.start({}, false), {
+    runtimeId: "terminal-runtime",
+  });
+  running = false;
+  await assert.rejects(metered.start({}, false), /no longer available/);
+  await assert.rejects(metered.restart({}, false), /cannot restart/);
+  assert.equal(boots, 0);
+});
 test("adding durable exit observations preserves seeded usage and activity rows", async () => {
   const { ComputerRuntimeUsage } = await import("../dist/fleet/index.js");
   const database = new DatabaseSync(":memory:");
@@ -1477,3 +1827,30 @@ test("adding durable exit observations preserves seeded usage and activity rows"
     database.close();
   }
 });
+
+for (const vm of [false, true]) {
+  for (const durable of [false, true]) {
+    test(`idle stop saves exactly once (${vm ? "VM" : "platform"}, ${durable ? "durable job" : "direct"})`, async (t) => {
+      const { FleetLifecycle } = await import("../dist/fleet/index.js");
+      let saves = 0;
+      const fixture = idleFleet(t, FleetLifecycle, {
+        vm,
+        backend: {
+          syncRecycledWorkspace: async () => {
+            saves++;
+          },
+        },
+      });
+      try {
+        fixture.clock.now += sleepWindow + minute;
+        if (durable)
+          await fixture.fleet.stopIdleRuntime(fixture.interval().runtimeId);
+        else await fixture.fleet.observe();
+        assert.equal(saves, 1);
+        assert.equal(fixture.destroyed.length, 1);
+      } finally {
+        fixture.database.close();
+      }
+    });
+  }
+}

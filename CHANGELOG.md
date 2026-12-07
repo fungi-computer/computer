@@ -1,5 +1,30 @@
 # @fungi.computer/computer
 
+## 0.24.5
+
+### Patch Changes
+
+- Changes since 0.24.4:
+
+  - fix(hub): decide Stop's unavailable answer from a status, and tighten the
+    terminal save test
+  - fix(computer): braces on the terminal save callback
+  - fix(hub): keep service stop's 503 and drop the unreachable stop_exhausted
+  - fix(computer): save a rebuilt terminal with the ledger's runtime identity
+  - fix(computer): bound saves before enforcement stops
+  - fix(computer): save terminal edits on close and before stops
+  - fix(computer): align stop contracts with integration
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.38.0
+  - @fungi.computer/cordyceps@0.5.0
+  - @fungi.computer/watchdog@0.2.0
+  - @fungi.computer/seam@0.2.13
+  - @fungi.computer/knapsack@0.4.50
+  - @fungi.computer/computer-contract@0.6.28
+
 ## 0.24.4
 
 ### Patch Changes

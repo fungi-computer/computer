@@ -1,4 +1,4 @@
-/* global WebSocket, fetch, setTimeout, clearTimeout, TextDecoder, TextEncoder */
+/* global WebSocket, fetch, setTimeout, clearTimeout, TextDecoder, TextEncoder, setInterval, clearInterval */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import process from "node:process";
@@ -174,7 +174,16 @@ try {
   );
   await waitFor(first.read, `PTY_MARKER_${session}`);
   await waitFor(first.read, "40 120");
+  // A fresh terminal writes and detaches before the old three-second probe.
+  // Read only durable Workspace data: no reconnect or Files pull can mask loss.
+  first.socket.send(
+    new TextEncoder().encode(
+      `printf '%s' '${session}' > '${file}'; printf 'DETACH_SAVED_%s\\n' "$((6*7))"\n`,
+    ),
+  );
+  await waitFor(first.read, "DETACH_SAVED_42");
   await close(first.socket);
+  await pollFilesRead(file, session, 1_000);
 
   const reconnect = openTerminal(session, "member-one");
   await waitForOpen(reconnect.socket);
@@ -276,7 +285,7 @@ try {
     "Computer list did not pull the PTY's write before listing",
   );
 
-  // 4. Loop. Only the periodic terminal sync can satisfy a reader that never
+  // 4. Typing. Only the terminal sync can satisfy a reader that never
   // pulls on its own (the Worker's `getWorkspace` stub behind /files/read).
   const ptyTickedPath = `/workspace/pty-ticked-${Date.now()}.txt`;
   const ptyTickedContent = `tick-${hex()}`;
@@ -286,9 +295,32 @@ try {
     ),
   );
   await waitFor(sync.read, "TICKED_56");
-  await pollFilesRead(ptyTickedPath, ptyTickedContent);
-
+  // Keep the terminal busy: a trailing-only debounce would never save.
+  const typing = setInterval(
+    () => sync.socket.send(new TextEncoder().encode(" ")),
+    250,
+  );
+  try {
+    await pollFilesRead(ptyTickedPath, ptyTickedContent, 3_500);
+  } finally {
+    clearInterval(typing);
+  }
+  const finalPath = `/workspace/detach-stop-${hex()}.txt`;
+  const finalContent = `last-edit-${hex()}`;
+  sync.socket.send(
+    new TextEncoder().encode(
+      `printf '%s' '${finalContent}' > '${finalPath}'; echo FINAL_$((8*8))\n`,
+    ),
+  );
+  await waitFor(sync.read, "FINAL_64");
   await close(sync.socket);
+  const stopped = await fetch(`${baseUrl}/host-container-stop`, {
+    method: "POST",
+  });
+  assert.equal(stopped.status, 200);
+  assert.deepEqual(await stopped.json(), { state: "sleeping" });
+  assert.equal(await containerRunning(), false);
+  await pollFilesRead(finalPath, finalContent, 1_000);
 
   process.stdout.write(
     `${JSON.stringify({
@@ -301,7 +333,8 @@ try {
       coldBootGuardChecked,
       workspaceWriteReachedLivePty: true,
       ptyWriteReachedFiles,
-      terminalLoopPulled: true,
+      terminalTypingPulledWithinThreeSeconds: true,
+      detachAndImmediateStopPreservedEdit: true,
     })}\n`,
   );
 } catch (error) {
