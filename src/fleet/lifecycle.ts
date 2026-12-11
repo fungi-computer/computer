@@ -542,6 +542,19 @@ export class FleetLifecycle {
     if (alarm === null || alarm > due) await this.ports.storage.setAlarm(due);
   }
 
+  /**
+   * Keep the idle watch alive while the ledger holds a runtime. A pass that was
+   * interrupted (a restart, a failed host call) can leave only a far wake such
+   * as a receipt's retention, and nothing else would look at the VM before the
+   * host's 24 hour backstop. Arming is earliest-wins, so this never delays an
+   * earlier wake.
+   */
+  async keepRuntimeWatch(): Promise<void> {
+    this.usage.ensure();
+    if (this.usage.open().length > 0)
+      await this.armRuntimeWatch(Date.now() + this.#watchMs);
+  }
+
   private async finishVmRecycle(): Promise<void> {
     for (const row of this.usage.pendingRecycles()) {
       const backing = row.backing;

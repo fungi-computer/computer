@@ -1,5 +1,14 @@
 # @fungi.computer/computer
 
+## 0.24.19
+
+### Patch Changes
+
+- Changes since 0.24.18:
+
+  - fix(computer): keep a running VM's idle watch armed across restarts and
+    failed passes
+
 ## 0.24.18
 
 ### Patch Changes
