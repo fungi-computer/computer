@@ -11,8 +11,11 @@ LABEL org.botanical.forage.source-revision=${FORAGE_SOURCE_REVISION} \
   org.botanical.forage.dependency-recipe-sha256=${FORAGE_DEPENDENCY_RECIPE_SHA256}
 
 WORKDIR /opt/forage-dependencies
-COPY --from=forage package.json ./package.json
-COPY pnpm-lock.yaml ./pnpm-lock.yaml
+# Copy with explicit modes: COPY keeps the build context's file mode, and a
+# context written under a 0077 umask (the CI runners') left both files 0600
+# root, so the unprivileged Computer could not read the lockfile.
+COPY --chmod=0644 --from=forage package.json ./package.json
+COPY --chmod=0644 pnpm-lock.yaml ./pnpm-lock.yaml
 # pnpm's offline policy checks also need registry metadata, not just tarballs.
 # Keep both seeds outside /root so an unprivileged Computer can copy them.
 RUN pnpm install --ignore-workspace --frozen-lockfile --ignore-scripts \

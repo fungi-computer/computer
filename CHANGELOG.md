@@ -1,5 +1,13 @@
 # @fungi.computer/computer
 
+## 0.24.20
+
+### Patch Changes
+
+- Changes since 0.24.19:
+
+  - fix(computer): copy the forage dependency seed with explicit modes
+
 ## 0.24.19
 
 ### Patch Changes
