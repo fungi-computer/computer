@@ -95,8 +95,19 @@ export async function proveServices(
   await exec(`ls ${dir}/.logs/web/current`);
 
   // Status is read from s6, never stored: running now, with its pid.
-  const live = JSON.parse(await exec("fungi-services status")).services.web;
-  assert.equal(live.state, "up");
+  // The re-enable's replacement may answer a moment before s6 settles on "up"
+  // (down but wanted up reads "restarting"): poll, bounded, for the promised state.
+  let live;
+  for (let end = Date.now() + 10_000; ; await delay(100)) {
+    live = JSON.parse(await exec("fungi-services status")).services.web;
+    if (live.state === "up") break;
+    assert.equal(
+      live.state,
+      "restarting",
+      "status reported an unexpected state",
+    );
+    assert.ok(Date.now() < end, "the service did not settle up");
+  }
   assert.ok(Number.isInteger(live.pid) && live.pid > 0);
   // Logs: the retained tail, newest last.
   await apply([
