@@ -1,5 +1,13 @@
 # @fungi.computer/computer
 
+## 0.24.26
+
+### Patch Changes
+
+- Changes since 0.24.25:
+
+  - fix(hub): explain computer and team failures and tidy settings on phones
+
 ## 0.24.25
 
 ### Patch Changes

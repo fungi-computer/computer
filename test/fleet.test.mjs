@@ -1573,10 +1573,15 @@ test("the owner sees the pool-full cause while the Computer sleeps, and a new ru
       reason,
       exitedAt: f.clock.now,
     };
-    assert.deepEqual(await f.fleet.readComputerState(), {
+    const sleeping = {
       state: "sleeping",
-      reason,
-    });
+      reason:
+        "this server ran low on space. Saved Workspace files are safe. Unsaved work was lost.",
+    };
+    assert.deepEqual(await f.fleet.readComputerState(), sleeping);
+    await f.fleet.observe();
+    assert.equal(f.fleet.usage.exit(f.backing)?.reason, reason);
+    assert.deepEqual(f.fleet.readObservedComputerState(), sleeping);
     f.runtime.running = true;
     f.runtime.runtimeId = "runtime-two";
     f.runtime.exit = null;

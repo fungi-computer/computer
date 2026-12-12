@@ -19,6 +19,10 @@ import { checkComputerGrant } from "./admission.js";
 import { computerKeepAwake } from "./keep-awake.js";
 import type { ComputerGrant } from "./wire.js";
 
+// Preserve the diagnostic in the recorded exit. Only this reason leaves the fleet.
+const poolFullReason =
+  "this server ran low on space. Saved Workspace files are safe. Unsaved work was lost.";
+
 /** A required save failed; stopping would discard the guest's edits. */
 export class ComputerSaveFailedError extends Error {
   constructor(cause: unknown) {
@@ -408,7 +412,7 @@ export class FleetLifecycle {
                 : ("running" as const),
           };
         if (runtime.exit?.code === "scratch_pool_full")
-          stoppedReason = runtime.exit.reason;
+          stoppedReason = poolFullReason;
       } else if (
         backing.kind === "platform-container" &&
         (await this.ports.backend.containerRunning(backing))
@@ -809,7 +813,7 @@ export class FleetLifecycle {
       if (backing.kind === "local") continue;
       const exit = this.usage.exit(backing);
       if (exit?.code === "scratch_pool_full")
-        return { state: "sleeping" as const, reason: exit.reason };
+        return { state: "sleeping" as const, reason: poolFullReason };
     }
     return { state: "sleeping" as const };
   }
