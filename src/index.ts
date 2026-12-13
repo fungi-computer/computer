@@ -1429,14 +1429,16 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
    */
   async executionIsLive(invocationId: string): Promise<boolean> {
     const record = this.#executions.get(invocationId);
+    // Native exec can reach egress before its SDK reply reaches this owner.
+    // Dispatch alone grants nothing: the subscriber probe below must prove it live.
     if (
       record === undefined ||
       record.phase === "closed" ||
       record.phase === "opening" ||
       (record.phase === "open" && !record.nativeOpened) ||
       (record.phase === "dispatching" &&
-        (record.invocation.kind !== "process" ||
-          this.#processStarts.has(invocationId)))
+        record.invocation.kind === "process" &&
+        this.#processStarts.has(invocationId))
     )
       return false;
     let route: Readonly<{ id: string; backing: HostedBacking }>;

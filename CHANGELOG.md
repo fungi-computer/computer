@@ -1,5 +1,13 @@
 # @fungi.computer/computer
 
+## 0.24.30
+
+### Patch Changes
+
+- Changes since 0.24.29:
+
+  - fix(apps): admit native fork pushes and activate selected forks
+
 ## 0.24.29
 
 ### Patch Changes

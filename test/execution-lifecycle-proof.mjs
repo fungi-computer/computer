@@ -880,3 +880,20 @@ test("existing scoped process retention prunes only eligible closed metadata and
     assert.equal(replayed.closes, 0);
   });
 });
+
+test("admits proven native egress while the exec SDK reply is still pending", async () => {
+  await withExecutionLaw(async ({ call }) => {
+    await call("pending-sdk-exec");
+    const dispatched = await call("await-native");
+    assert.equal(dispatched.rawNativeAvailable, true);
+    assert.equal(dispatched.execSettled, false);
+    const live = await call("probe");
+    assert.equal(
+      live.live,
+      true,
+      "native Git may reach egress before the SDK reply reaches its owner",
+    );
+    assert.ok(live.nativeProbes > dispatched.nativeProbes);
+    await call("release-sdk");
+  });
+});
