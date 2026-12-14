@@ -1,5 +1,13 @@
 # @fungi.computer/computer
 
+## 0.24.31
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/agar@0.43.1
+  - @fungi.computer/seam@0.2.15
+
 ## 0.24.30
 
 ### Patch Changes
