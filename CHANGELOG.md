@@ -1,5 +1,11 @@
 # @fungi.computer/computer
 
+## 0.24.33
+
+### Patch Changes
+
+- @fungi.computer/agar@0.43.3
+
 ## 0.24.32
 
 ### Patch Changes
