@@ -3,7 +3,7 @@
 // uses: binary frames carry PTY bytes both ways, a client text frame
 // `{"type":"resize","cols":N,"rows":N}` resizes, and the server sends
 // `{"type":"ready","information":{...}}` with display facts,
-// `{"type":"exit","code":N}` and `{"type":"error"}`.
+// `{"type":"exit","code":N}` and `{"type":"error","message":"…"}`.
 //
 // `/ssh` is a second door on the same port: each WebSocket carries one raw SSH
 // stream (binary frames only) to a fixed `sshd -i`, run as this process's

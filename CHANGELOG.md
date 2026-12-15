@@ -1,5 +1,16 @@
 # @fungi.computer/computer
 
+## 0.24.35
+
+### Patch Changes
+
+- Changes since 0.24.34:
+
+  - fix(computer): isolate caller replay and explain terminal refusals
+
+- Updated dependencies
+  - @fungi.computer/agar@0.43.5
+
 ## 0.24.34
 
 ### Patch Changes

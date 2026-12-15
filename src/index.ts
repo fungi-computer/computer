@@ -221,6 +221,9 @@ const computerBinding = "COMPUTER";
 const utf8 = new TextEncoder();
 const terminalDefaultCols = 80;
 const terminalDefaultRows = 24;
+const localTerminalUnavailable =
+  "This Computer is local-only and has no terminal. Use Commands instead.";
+
 async function sha256(value: string): Promise<string> {
   const bytes = new TextEncoder().encode(value);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -2687,6 +2690,20 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         { status: 400 },
       );
     }
+    // A browser cannot read an HTTP error body from a refused upgrade.
+    // Use the terminal server's error frame so an admitted App sees the cause
+    // even when optional setup facts are unavailable to its caller.
+    if (this.hostedRoute() === undefined) {
+      accept();
+      const pair = new WebSocketPair();
+      const [client, server] = [pair[0], pair[1]];
+      server.accept();
+      server.send(
+        JSON.stringify({ type: "error", message: localTerminalUnavailable }),
+      );
+      server.close(1008, "No hosted terminal");
+      return new Response(null, { status: 101, webSocket: client });
+    }
     return await this.#terminalServerUpgrade(request, accept, async () => {
       const target = new URL("http://localhost/pty");
       target.search = new URLSearchParams({
@@ -2744,8 +2761,8 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     const hosted = this.hostedRoute();
     if (hosted === undefined)
       return Response.json(
-        { error: "Computer container is unavailable" },
-        { status: 502 },
+        { error: localTerminalUnavailable },
+        { status: 409 },
       );
     try {
       const workspace = await this.readyWorkspace();
