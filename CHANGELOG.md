@@ -1,5 +1,13 @@
 # @fungi.computer/computer
 
+## 0.24.37
+
+### Patch Changes
+
+- Changes since 0.24.36:
+
+  - fix(tooling): align nightly proofs with current behavior
+
 ## 0.24.36
 
 ### Patch Changes

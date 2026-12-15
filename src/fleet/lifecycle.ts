@@ -20,7 +20,7 @@ import { computerKeepAwake } from "./keep-awake.js";
 import type { ComputerGrant } from "./wire.js";
 
 // Preserve the diagnostic in the recorded exit. Only this reason leaves the fleet.
-const poolFullReason =
+export const poolFullReason =
   "this server ran low on space. Saved Workspace files are safe. Unsaved work was lost.";
 
 /** A required save failed; stopping would discard the guest's edits. */
