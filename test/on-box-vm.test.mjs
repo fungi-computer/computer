@@ -23,17 +23,10 @@ const host = new OnBoxVmContainerHost(
 );
 
 test("an expired VM destroy request is a typed timeout, not an offline observation", async (t) => {
-  t.mock.method(globalThis.AbortSignal, "timeout", (timeoutMs) => {
-    assert.ok(Number.isSafeInteger(timeoutMs) && timeoutMs > 0);
-    return globalThis.AbortSignal.abort(
-      new globalThis.DOMException(
-        "Host request deadline expired",
-        "TimeoutError",
-      ),
-    );
-  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   t.mock.method(globalThis, "fetch", async (_url, init) => {
     assert.ok(init.signal, "the host request must carry its deadline");
+    t.mock.timers.tick(60_000);
     init.signal.throwIfAborted();
     throw new Error("an expired request must not execute");
   });
@@ -98,16 +91,10 @@ test(
   async (t) => {
     const nativeFetch = globalThis.fetch;
     // Mocked once: a second mock of the same method would outlive this test.
-    let controller = new globalThis.AbortController();
-    t.mock.method(globalThis.AbortSignal, "timeout", () => controller.signal);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     t.mock.method(globalThis, "fetch", async (...args) => {
       const response = await nativeFetch(...args);
-      controller.abort(
-        new globalThis.DOMException(
-          "Host request deadline expired",
-          "TimeoutError",
-        ),
-      );
+      t.mock.timers.tick(60_000);
       return response;
     });
     for (const status of [200, 503]) {
@@ -131,7 +118,6 @@ test(
         env,
         "a".repeat(64),
       );
-      controller = new globalThis.AbortController();
       await assert.rejects(local.state(), (cause) => {
         assert.equal(cause._tag, "OnBoxVmTimeoutError");
         assert.equal(cause.operation, "status");

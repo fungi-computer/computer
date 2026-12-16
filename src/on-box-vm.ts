@@ -319,7 +319,11 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     if (operation === "inventory") path = "/vms";
     else if (operation !== "status") path += `/${operation}`;
     const url = `${this.#placement.origin}${path}`;
-    const signal = AbortSignal.timeout(vmControlTimeoutMs);
+    const deadline = new AbortController();
+    const timer = setTimeout(() => {
+      deadline.abort();
+    }, vmControlTimeoutMs);
+    const signal = deadline.signal;
     try {
       const response = await fetch(url, {
         ...(await signedVmRequest(this.#env, this.#placement, url, body)),
@@ -337,6 +341,8 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
           timeoutMs: vmControlTimeoutMs,
         });
       throw cause;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

@@ -1,5 +1,22 @@
 # @fungi.computer/computer
 
+## 0.24.40
+
+### Patch Changes
+
+- Changes since 0.24.39:
+
+  - fix(media): refuse invalid compositions before retention
+  - fix(watchdog): share durable alarm ownership
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.44.0
+  - @fungi.computer/watchdog@0.2.2
+  - @fungi.computer/knapsack@0.4.63
+  - @fungi.computer/seam@0.2.16
+  - @fungi.computer/computer-contract@0.6.42
+
 ## 0.24.39
 
 ### Patch Changes

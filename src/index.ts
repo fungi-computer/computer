@@ -1818,6 +1818,23 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     return (await this.readFileAfterAcceptance(input, () => undefined)).body;
   }
 
+  /** Resource hosts inspect file metadata under the same queue, Workspace sync and acceptance fence as byte reads. */
+  protected async statFileAfterAcceptance(
+    input: ComputerFileReadInput,
+    accept: () => void,
+  ): Promise<{ size: number } | null> {
+    const { path } = readInputSchema.parse(input);
+    await this.prepareFiles();
+    return this.#withBinaryFile(async () => {
+      const workspace = await this.readyWorkspace();
+      accept();
+      await this.#syncRunningHosted("pull");
+      const stat = await workspace.fs.stat(path);
+      accept();
+      return stat.isFile ? { size: stat.size } : null;
+    });
+  }
+
   /** Resource hosts may accept authority after the file queue and Workspace are ready. */
   protected async readFileAfterAcceptance(
     input: ComputerFileByteReadInput,
