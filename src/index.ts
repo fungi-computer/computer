@@ -1198,10 +1198,21 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         using run = await workspace.runtime.exec(command, {
           backend: target,
           encoding: "utf8",
-          timeoutMs: 30_000,
+          // Longer than fungi-services may take for one service that will not
+          // stop: its lock, the stop grace, the kill and the supervisor's end.
+          timeoutMs: 60_000,
         });
         const { status, exitCode, stdout, stderr } = await run.result();
         return { status, exitCode, stdout, stderr };
+      },
+      report: ({ name, failure, detail }) => {
+        Effect.runSync(
+          Effect.logError("Computer service was not applied", {
+            name,
+            failure,
+            detail,
+          }),
+        );
       },
     };
   }
@@ -1228,6 +1239,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         await applyDeclaredServices({
           inventory: this.services,
           run: runtime.run,
+          report: runtime.report,
         });
       } catch (cause) {
         Effect.runSync(

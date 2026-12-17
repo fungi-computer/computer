@@ -50,9 +50,11 @@ function sqliteStorage() {
 function fixture({ awake = true, live = {} } = {}) {
   const inventory = new ComputerServiceInventory(sqliteStorage(), () => 5);
   const commands = [];
+  const reported = [];
   const state = { awake, live, fail: null, logs: ["one", "two"] };
   const runtime = {
     awake: () => Promise.resolve(state.awake),
+    report: (failed) => reported.push(failed),
     run: (command) => {
       commands.push(command);
       if (state.fail !== null) return Promise.resolve(state.fail);
@@ -76,7 +78,7 @@ function fixture({ awake = true, live = {} } = {}) {
       return ok(JSON.stringify({ applied: [], removed: [] }));
     },
   };
-  return { inventory, runtime, commands, state };
+  return { inventory, runtime, commands, reported, state };
 }
 const web = { name: "web", command: "node server.js", port: 3000 };
 
@@ -243,6 +245,53 @@ test("a failed apply keeps the declaration and says why", async () => {
       error.message.includes("not running"),
   );
   assert.equal(f.inventory.get("web")?.command, "node server.js");
+});
+
+test("a service that would not stop fails its own operation, never another service's", async () => {
+  const f = fixture({ live: { api: { state: "up", pid: 7, seconds: 1 } } });
+  const stuck = {
+    name: "web",
+    failure: "stuck",
+    detail: "still running after TERM and KILL",
+  };
+  await declareService(f.inventory, f.runtime, web, "agent");
+  f.state.fail = {
+    status: "completed",
+    exitCode: 1,
+    stdout: "",
+    stderr: `fungi-services: web: Error\n${JSON.stringify({ failed: [stuck] })}\n`,
+  };
+  const run = f.runtime.run;
+  const runtime = {
+    ...f.runtime,
+    run: async (command) => {
+      const result = await run(command);
+      f.state.fail = null;
+      return result;
+    },
+  };
+  const other = await declareService(
+    f.inventory,
+    runtime,
+    { name: "api", command: "node api.js" },
+    "agent",
+  );
+  assert.equal(other.status.state, "up");
+  assert.deepEqual(f.reported, [stuck]);
+  f.state.fail = {
+    status: "completed",
+    exitCode: 1,
+    stdout: "",
+    stderr: JSON.stringify({ failed: [stuck] }),
+  };
+  await assert.rejects(
+    removeService(f.inventory, runtime, "web"),
+    (error) =>
+      error instanceof ComputerServicesApplyError &&
+      error.service === "web" &&
+      error.message.includes("Computer service web") &&
+      error.message.includes("still running after TERM and KILL"),
+  );
 });
 
 test("a port another owner holds refuses the declaration before anything runs", async () => {

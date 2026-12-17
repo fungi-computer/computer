@@ -3,8 +3,32 @@ import { Buffer } from "node:buffer";
 import { execFile } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { shellWord } from "../container/services-render.mjs";
 
 const run = promisify(execFile);
+
+/** A server that answers with its pid and a message, after running `setup`. */
+const program = (message, { setup = "", port = 3000 } = {}) =>
+  `node -e '${setup}require("http").createServer((q,r)=>r.end(process.pid+" ${message}")).listen(${String(port)})'`;
+const ignoresTerm = 'process.on("SIGTERM",()=>{});';
+/** Takes 8 s to save its work to `file` once it is asked to stop. */
+const savesTo = (file) =>
+  `process.on("SIGTERM",()=>setTimeout(()=>{require("fs").writeFileSync("${file}","saved");process.exit()},8000));`;
+
+/**
+ * Commands a TERM to their first process alone does not end: s6 never reaches
+ * ./finish for the first three, and the last leaves a child that ignores it.
+ */
+const stubbornCommands = {
+  "a shell trap that waits for its child": (message, port) =>
+    `trap 'echo cleanup' TERM; ${program(message, { port })}`,
+  "a script with a trap, run by exec": (message, port) =>
+    `exec bash -c ${shellWord(`trap 'echo cleanup' TERM; ${program(message, { port })}; echo ended`)}`,
+  "a program that ignores TERM, run by exec": (message, port) =>
+    `exec ${program(message, { setup: ignoresTerm, port })}`,
+  "a shell whose child ignores TERM": (message, port) =>
+    `true; ${program(message, { setup: ignoresTerm, port })}; echo ended`,
+};
 
 /**
  * Prove declared services on a running Computer container, as its unprivileged
@@ -36,12 +60,11 @@ export async function proveServices(
     exec(
       `echo ${Buffer.from(JSON.stringify({ services })).toString("base64")} | base64 -d | fungi-services apply`,
     );
-  const server = (message) =>
-    `node -e 'require("http").createServer((q,r)=>r.end(process.pid+" ${message}")).listen(3000)'`;
-  const answer = async () => {
+  const server = (message) => program(message);
+  const answer = async (port = 3000) => {
     try {
       return await exec(
-        `node -e 'fetch("http://127.0.0.1:3000").then(r=>r.text()).then(t=>process.stdout.write(t)).catch(()=>process.exit(1))'`,
+        `node -e 'fetch("http://127.0.0.1:${String(port)}").then(r=>r.text()).then(t=>process.stdout.write(t)).catch(()=>process.exit(1))'`,
       );
     } catch (error) {
       // The probe exits 1 when nothing answers; anything else is a real failure.
@@ -161,5 +184,219 @@ export async function proveServices(
   await apply([]);
   await silent(5_000);
   await exec(`test ! -e ${dir}/web`);
+
+  // Stops race the supervisor: a TERM can land while the command is starting,
+  // and a supervisor told to exit is started again until its directory goes.
+  // Neither may leave an old copy on the port, so repeat both.
+  for (let round = 0; round < 12; round += 1) {
+    await apply([{ ...web, enabled: false, command: server("old") }]);
+    await apply([{ ...web, command: server(`old${String(round)}`) }]);
+    await apply([{ ...web, command: server(`new${String(round)}`) }]);
+    const end = Date.now() + 10_000;
+    while (!(await answer())?.endsWith(` new${String(round)}`)) {
+      assert.ok(
+        Date.now() < end,
+        `an old copy kept the port, round ${String(round)}`,
+      );
+      await delay(100);
+    }
+    await apply([]);
+    await silent(5_000);
+  }
+
+  const states = async () =>
+    JSON.parse(await exec("fungi-services status")).services;
+  const up = async (name) => {
+    for (let end = Date.now() + 5_000; ; await delay(100)) {
+      const state = (await states())[name]?.state;
+      if (state === "up") return;
+      assert.ok(Date.now() < end, `${name} is ${String(state)}, not up`);
+    }
+  };
+  const serves = async (message, what, port = 3000) => {
+    for (let end = Date.now() + 8_000; ; await delay(100)) {
+      const text = await answer(port);
+      if (text?.endsWith(` ${message}`)) return text;
+      assert.ok(
+        Date.now() < end,
+        `${what}: ${String(text)} answers, not ${message}`,
+      );
+    }
+  };
+  const beside = (name) => ({ name, command: "sleep 600", enabled: true });
+
+  // Change, restart, stop and remove must all end a command that TERM does not,
+  // and another service in the same call must get its own change.
+  const stubborn = Object.entries(stubbornCommands).map(
+    ([what, command], index) => {
+      const port = 3001 + index;
+      return {
+        what,
+        port,
+        name: `stubborn-${String(index)}`,
+        command: (message) => command(message, port),
+      };
+    },
+  );
+  const declared = (message, enabled = true) =>
+    stubborn.map(({ name, command }) => ({
+      name,
+      command: command(message),
+      enabled,
+    }));
+  const allServe = (message, when) =>
+    Promise.all(
+      stubborn.map(({ what, port }) =>
+        serves(message, `${what}, ${when}`, port),
+      ),
+    );
+  const noneServe = async (when) => {
+    for (const { what, port } of stubborn)
+      assert.equal(await answer(port), null, `${what}: answers after ${when}`);
+  };
+  await apply(declared("v1"));
+  await allServe("v1", "declared");
+  await apply([...declared("v2"), beside("changed")]);
+  const changed = await allServe("v2", "changed");
+  await up("changed");
+  for (const [index, { what, port, name }] of stubborn.entries()) {
+    await exec(`fungi-services restart ${name}`);
+    assert.notEqual(
+      await serves("v2", `${what}, restarted`, port),
+      changed[index],
+    );
+  }
+  await apply([...declared("v2", false), beside("stopped")]);
+  await noneServe("a stop");
+  for (const { name } of stubborn)
+    assert.equal((await states())[name].state, "down");
+  await up("stopped");
+  await apply(declared("v2"));
+  await allServe("v2", "started again");
+  await apply([beside("removed")]);
+  await noneServe("a removal");
+  assert.deepEqual(Object.keys(await states()), ["removed"]);
+  await up("removed");
+  await apply([]);
+
+  // A program that needs 8 s to save its work gets them, whether s6 signals it
+  // or ./finish does. A command sent meanwhile waits its turn.
+  const savers = {
+    execed: (file) => `exec ${program("saver", { setup: savesTo(file) })}`,
+    "in-a-shell": (file) =>
+      `cd /workspace && ${program("saver", { setup: savesTo(file), port: 3001 })}`,
+  };
+  const saving = Object.entries(savers).map(([name, command]) => ({
+    name,
+    command: command(`/workspace/${name}.saved`),
+    enabled: true,
+  }));
+  await exec("rm -f /workspace/*.saved");
+  await apply([...saving, beside("other")]);
+  await serves("saver", "execed");
+  await serves("saver", "in-a-shell", 3001);
+  await up("other");
+  const ended = [];
+  const stopping = apply([
+    ...saving.map((service) => ({ ...service, enabled: false })),
+    beside("other"),
+  ]).then(() => ended.push("stop"));
+  await delay(1_000);
+  await exec("fungi-services restart other");
+  ended.push("restart");
+  await stopping;
+  assert.deepEqual(ended, ["stop", "restart"]);
+  for (const { name } of saving)
+    assert.equal(await exec(`cat /workspace/${name}.saved`), "saved", name);
+  await exec("rm /workspace/*.saved");
+  await apply([]);
+
+  // A process that left the service's group still holds its output open. The
+  // service is removed all the same, and one added again by that name gets a
+  // logger that reads, so a program that prints a lot does not block.
+  await apply([
+    { ...web, command: "setsid sleep 4321 & exec sleep 600", enabled: true },
+  ]);
+  await exec(
+    `for i in $(seq 50); do pgrep -xf "sleep 4321" >/dev/null && exit 0; sleep 0.1; done; exit 1`,
+  );
+  assert.deepEqual(JSON.parse(await apply([])).removed, ["web"]);
+  assert.equal((await exec("pgrep -xc s6-log || true")).trim(), "0");
+  await apply([
+    {
+      ...web,
+      command: `exec node -e 'let n=0;setInterval(()=>{const l=String(++n).padStart(1000,".");require("fs").writeSync(1,l+"\\n")},2)'`,
+    },
+  ]);
+  const printed = async () =>
+    Number(
+      JSON.parse(await exec("fungi-services logs web 1"))
+        .lines.at(-1)
+        ?.replaceAll(".", "") ?? 0,
+    );
+  // Well past the 64 KiB a pipe holds with nobody reading it.
+  for (let end = Date.now() + 10_000; (await printed()) < 300;)
+    assert.ok(Date.now() < end, "the re-added service's output stalled");
+  await exec(`kill $(pgrep -xf "sleep 4321")`);
+  await apply([]);
+
+  // A service whose supervisor never appears is reported, not called applied.
+  const scanner = (await exec("pgrep -x s6-svscan")).trim();
+  assert.match(scanner, /^[1-9]\d*$/u);
+  await exec(`kill -STOP ${scanner}`);
+  const unsupervised = await apply([beside("late")]).then(
+    () => assert.fail("a service that never started was not reported"),
+    (error) => error,
+  );
+  await exec(`kill -CONT ${scanner}`);
+  assert.deepEqual(JSON.parse(unsupervised.stdout).applied, []);
+  assert.deepEqual(JSON.parse(unsupervised.stderr.trim().split("\n").at(-1)), {
+    failed: [
+      {
+        failure: "timeout",
+        detail: "timed out waiting for the supervisor of late",
+        name: "late",
+      },
+    ],
+  });
+  await up("late");
+  await apply([]);
+
+  // A service that cannot be stopped at all, here because its supervisor is
+  // frozen, is reported by name with the reason, and holds up no other.
+  await apply([web, beside("other")]);
+  await serves("one", "before the freeze");
+  const supervisor = (await exec(`pgrep -xf "s6-supervise web"`)).trim();
+  assert.match(supervisor, /^[1-9]\d+$/u);
+  await exec(`kill -STOP ${supervisor}`);
+  const refused = await apply([
+    { ...beside("other"), command: "sleep 601" },
+    beside("fresh"),
+  ]).then(
+    () => assert.fail("a service that could not be stopped was not reported"),
+    (error) => error,
+  );
+  assert.equal(refused.code, 1);
+  assert.deepEqual(JSON.parse(refused.stderr.trim().split("\n").at(-1)), {
+    failed: [
+      {
+        failure: "stuck",
+        detail: "still running after TERM and KILL",
+        name: "web",
+      },
+    ],
+  });
+  assert.deepEqual(JSON.parse(refused.stdout), {
+    applied: ["other", "fresh"],
+    removed: [],
+  });
+  await up("other");
+  await up("fresh");
+  await exec(`pgrep -xf "sleep 601"`);
+  // Once it can be stopped, the next apply finishes the removal.
+  await exec(`kill -CONT ${supervisor}`);
+  await apply([]);
+  await silent(5_000);
+  assert.deepEqual(await states(), {});
   return { restartedWithin: "2s" };
 }

@@ -36,9 +36,12 @@ export function shellWord(text) {
   return `'${text.replaceAll("'", `'\\''`)}'`;
 }
 
+/** How long a stopped service may take to finish before its processes are killed. */
+export const stopGraceSeconds = 10;
+
 /**
- * The files of one service: its `run`, its logger's `run` and the `down`
- * marker when stopped.
+ * The files of one service: its `run`, its `finish` and that script's time
+ * limit, its logger's `run` and the `down` marker when stopped.
  */
 export function renderService(service, { workspace, logRoot }) {
   const env = Object.entries(service.env ?? {}).map(
@@ -49,16 +52,28 @@ export function renderService(service, { workspace, logRoot }) {
     "exec 2>&1\n",
     `cd ${shellWord(service.cwd ?? workspace)} || exit 1\n`,
     ...env,
-    // s6 signals only this script. The command runs beside it in the service's
-    // own process group, so a stop or restart ends everything it started, not
-    // just its shell.
-    `/bin/sh -c ${shellWord(service.command)} &\n`,
-    "child=$!\n",
-    "trap 'kill -TERM 0 2>/dev/null' TERM INT\n",
-    'wait "$child"\n',
-    "status=$?\n",
-    'while kill -0 "$child" 2>/dev/null; do wait "$child"; status=$?; done\n',
-    'exit "$status"\n',
+    // The command replaces this script, in the session s6 gives the service.
+    // s6 signals only that process; ./finish ends the rest of its group.
+    `exec /bin/sh -c ${shellWord(service.command)}\n`,
+  ].join("");
+  // s6 runs ./finish once ./run has exited, with the run's process group as
+  // $4, and waits for it before it reports the service down or starts it again.
+  // It ends everything left in that group: TERM, the grace, then KILL. A
+  // process that left the group (setsid, a daemon) is out of its reach.
+  const finish = [
+    "#!/bin/sh\n",
+    // Group 0 is this script's own, and 1 would mean every process.
+    'case "$4" in "" | *[!0-9]*) exit 0 ;; esac\n',
+    '[ "$4" -gt 1 ] || exit 0\n',
+    // dash takes -- only after -s; without -- a procps kill reads -N as "all".
+    'kill -s TERM -- "-$4" 2>/dev/null || exit 0\n',
+    // By the clock, not by counting sleeps, which run long on a busy Computer.
+    // One second more, because `date` drops the fraction.
+    `end=$(($(date +%s) + ${String(stopGraceSeconds + 1)}))\n`,
+    'while kill -s 0 -- "-$4" 2>/dev/null; do\n',
+    '  [ "$(date +%s)" -lt "$end" ] || { kill -s KILL -- "-$4" 2>/dev/null; exit 0; }\n',
+    "  sleep 0.1\n",
+    "done\n",
   ].join("");
   const logger = [
     "#!/bin/sh\n",
@@ -67,6 +82,9 @@ export function renderService(service, { workspace, logRoot }) {
   ].join("");
   return {
     run,
+    finish,
+    // Without this s6 kills ./finish after 5 s, before its grace is over.
+    timeoutFinish: `${String((stopGraceSeconds + 2) * 1_000)}\n`,
     logRun: logger,
     down: service.enabled ? null : "",
   };
@@ -74,11 +92,9 @@ export function renderService(service, { workspace, logRoot }) {
 
 /**
  * What to do to reach the declared set. `existing` maps each service directory
- * now in the scan directory to its current `run` text. A directory the supervisor
- * has not seen yet starts itself (or stays down), so only a directory that
- * already has a supervisor needs a control command: restart when its run file
- * changed (up and TERM, which also starts a stopped one), up when it should run,
- * down when it should not.
+ * now in the scan directory to its current `run` text. One of those is stopped
+ * when its run file changed or it should not run. Every enabled service is then
+ * started, which does nothing to one that already runs.
  */
 export function planApply(input, existing, options) {
   const declared = new Map();
@@ -88,19 +104,19 @@ export function planApply(input, existing, options) {
       files: renderService(service, options),
     });
   const write = [];
-  const control = [];
+  const stop = [];
+  const start = [];
   const remove = [];
   for (const [name, { service, files }] of declared) {
     write.push({ name, ...files });
+    if (service.enabled) start.push(name);
     const current = existing.get(name);
     if (current === undefined) continue;
-    if (!service.enabled) control.push({ name, command: "-d" });
-    else if (current !== files.run) control.push({ name, command: "-ut" });
-    else control.push({ name, command: "-u" });
+    if (!service.enabled || current !== files.run) stop.push(name);
   }
   for (const name of existing.keys())
     if (!declared.has(name)) remove.push(name);
-  return { write, control, remove };
+  return { write, stop, start, remove };
 }
 
 /**

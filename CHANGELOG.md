@@ -1,5 +1,19 @@
 # @fungi.computer/computer
 
+## 0.24.47
+
+### Patch Changes
+
+- Changes since 0.24.46:
+
+  - fix(computer): give a stopped service ten seconds and end its logger
+  - fix(computer): stop a service whatever its command does with a stop
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.45.1
+  - @fungi.computer/computer-contract@0.6.47
+
 ## 0.24.46
 
 ### Patch Changes

@@ -7,7 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
@@ -94,13 +94,44 @@ test("the run file enters the cwd, exports plain env and runs the command as wri
   }
 });
 
-test("stopping the run file ends every process its command started, and a crash exit is reported", async () => {
+/**
+ * Supervise rendered files the way s6-supervise does: ./run in its own
+ * session, and once it exits, ./finish with the exit code, signal number,
+ * service name and the run's process group.
+ */
+const supervise = (dir, files) => {
+  const run = join(dir, "run");
+  const finish = join(dir, "finish");
+  writeFileSync(run, files.run, { mode: 0o755 });
+  writeFileSync(finish, files.finish, { mode: 0o755 });
+  const child = spawn("setsid", [run], { stdio: "ignore" });
+  const exited = new Promise((resolve) =>
+    child.once("exit", (code, signal) => resolve({ code, signal })),
+  );
+  return {
+    pid: child.pid,
+    /** TERM ./run as s6 does, then run ./finish; resolves with ./run's exit. */
+    stop: async () => {
+      child.kill("SIGTERM");
+      const exit = await exited;
+      const number = exit.signal === null ? 0 : constants.signals[exit.signal];
+      const finished = spawnSync(
+        finish,
+        [String(exit.code ?? 256), String(number), "web", String(child.pid)],
+        { timeout: 12_000 },
+      );
+      assert.equal(finished.status, 0, "./finish must end within s6's limit");
+      return exit;
+    },
+  };
+};
+
+test("a stop ends every process the command started, and a crash exit is reported", async () => {
   const dir = mkdtempSync(join(tmpdir(), "services-render-"));
   try {
-    const run = join(dir, "run");
     const marker = join(dir, "grandchild.pid");
-    writeFileSync(
-      run,
+    const service = supervise(
+      dir,
       renderService(
         {
           name: "web",
@@ -108,26 +139,20 @@ test("stopping the run file ends every process its command started, and a crash 
           enabled: true,
         },
         options,
-      ).run,
-      { mode: 0o755 },
+      ),
     );
-    // Its own session, as s6-supervise gives a service, so the group signal
-    // cannot reach this test.
-    const child = spawn("setsid", [run], { stdio: "ignore" });
-    const exited = new Promise((resolve) => child.once("exit", resolve));
     for (let waited = 0; !existsSync(marker); waited += 1) {
       assert.ok(waited < 200, "the command did not start");
       await delay(25);
     }
     const grandchild = Number(readFileSync(marker, "utf8"));
     assert.equal(alive(grandchild), true);
-    process.kill(child.pid, "SIGTERM");
-    await exited;
-    for (let waited = 0; alive(grandchild); waited += 1) {
-      assert.ok(waited < 200, "the command's process survived the stop");
-      await delay(25);
-    }
+    // The command itself takes s6's TERM: no wrapper shell re-entering a trap
+    // on its own group signal until it crashes.
+    assert.deepEqual(await service.stop(), { code: null, signal: "SIGTERM" });
+    assert.equal(alive(grandchild), false);
     // A command that exits reports its own status, so s6 can tell a crash.
+    const run = join(dir, "run");
     writeFileSync(
       run,
       renderService({ name: "web", command: "exit 7", enabled: true }, options)
@@ -135,6 +160,79 @@ test("stopping the run file ends every process its command started, and a crash 
       { mode: 0o755 },
     );
     assert.equal(spawnSync(run).status, 7);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a TERM at any moment of startup never leaves the command running", async () => {
+  // s6 restarts a stopped service with up-then-TERM, so the TERM can land
+  // while ./run is still starting its command. Sweep that window with a
+  // command that also leaves a child behind its shell.
+  const dir = mkdtempSync(join(tmpdir(), "services-render-"));
+  const command = `sleep ${String(40_000 + process.pid)}`;
+  try {
+    const files = renderService(
+      { name: "web", command: `${command} & ${command}`, enabled: true },
+      options,
+    );
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const service = supervise(dir, files);
+      // 0 to 2 ms after the spawn, in 25 µs steps.
+      const until = process.hrtime.bigint() + BigInt((attempt % 80) * 25_000);
+      while (process.hrtime.bigint() < until);
+      await service.stop();
+      assert.notEqual(
+        spawnSync("pgrep", ["-f", `^${command}$`]).status,
+        0,
+        `the command outlived its stopped service (attempt ${String(attempt)})`,
+      );
+    }
+  } finally {
+    spawnSync("pkill", ["-f", `^${command}$`]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("finish signals nothing unless given a real process group", () => {
+  const dir = mkdtempSync(join(tmpdir(), "services-render-"));
+  try {
+    const finish = join(dir, "finish");
+    writeFileSync(
+      finish,
+      renderService({ name: "web", command: "true", enabled: true }, options)
+        .finish,
+    );
+    // A shell function shadows the kill builtin, so this can never signal.
+    const signalled = (...group) =>
+      execFileSync(
+        "sh",
+        [
+          "-c",
+          `kill() { echo "kill $*"; return 1; }; . ${shellWord(finish)}`,
+          "sh",
+          "256",
+          "15",
+          "web",
+          ...group,
+        ],
+        { encoding: "utf8" },
+      );
+    assert.equal(signalled("4242"), "kill -s TERM -- -4242\n");
+    assert.equal(signalled(), "");
+    for (const group of [
+      "",
+      "0",
+      "1",
+      "00",
+      "01",
+      "-1",
+      "-5",
+      "1x",
+      "4 2",
+      " ",
+    ])
+      assert.equal(signalled(group), "", JSON.stringify(group));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -157,7 +255,7 @@ test("the default directory is the Workspace and the logger keeps about 5 MB per
   );
 });
 
-test("applying controls only services s6 already supervises, and removes the rest", () => {
+test("applying stops what changed or is stopped, starts what is enabled, and removes the rest", () => {
   const declared = (name, command, enabled = true) => ({
     name,
     command,
@@ -192,12 +290,8 @@ test("applying controls only services s6 already supervises, and removes the res
       ["fresh-stopped", ""],
     ],
   );
-  // A new directory starts itself, or stays down, with no control command racing its supervisor.
-  assert.deepEqual(plan.control, [
-    { name: "same", command: "-u" },
-    { name: "changed", command: "-ut" },
-    { name: "stopped", command: "-d" },
-  ]);
+  assert.deepEqual(plan.stop, ["changed", "stopped"]);
+  assert.deepEqual(plan.start, ["fresh", "same", "changed"]);
   assert.deepEqual(plan.remove, ["gone"]);
 });
 

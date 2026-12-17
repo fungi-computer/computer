@@ -15,11 +15,13 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import process from "node:process";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   applyInputSchema,
   parseSvstat,
   planApply,
+  stopGraceSeconds,
   tailLog,
 } from "./services-render.mjs";
 
@@ -47,7 +49,9 @@ async function existingServices() {
   return found;
 }
 
-/** s6-svc exits 111 when no supervisor listens, which is true of a service that never started. */
+/** A service whose process group outlived both TERM and KILL. */
+class ServiceStuckError extends Error {}
+
 /**
  * What went wrong, for the Hub to say in words. s6 reports its failures only as
  * text, so this is the one place that reads it; callers get the kind.
@@ -58,22 +62,130 @@ function failureOf(error) {
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "");
-  const kind = /timed out|ETIMEDOUT/u.test(text)
-    ? "timeout"
-    : /unable to control|supervisor not listening/u.test(text)
-      ? "refused"
-      : /No such file|ENOENT/u.test(text)
-        ? "missing"
-        : "other";
+  const kind =
+    error instanceof ServiceStuckError
+      ? "stuck"
+      : /timed out|ETIMEDOUT/u.test(text)
+        ? "timeout"
+        : /unable to control|supervisor not listening/u.test(text)
+          ? "refused"
+          : /No such file|ENOENT/u.test(text)
+            ? "missing"
+            : "other";
   return { failure: kind, detail: (lines.at(-1) ?? "").slice(0, 300) };
 }
 
-async function stopSupervisor(name) {
+const svc = (name, ...flags) => run("s6-svc", [...flags, join(scanDir, name)]);
+
+/** Whether a supervisor listens on this service directory now. */
+async function listening(directory) {
   try {
-    await control(name, "-dx");
+    await run("s6-svok", [directory]);
+    return true;
   } catch (error) {
-    if (error.code !== 111) throw error;
+    if (error.code !== 1) throw error;
+    return false;
   }
+}
+
+/** Wait up to `ms` for a directory to be supervised, or not; whether it came true. */
+async function settles(directory, wanted, ms) {
+  for (const end = Date.now() + ms; ; await delay(50)) {
+    if ((await listening(directory)) === wanted) return true;
+    if (Date.now() >= end) return false;
+  }
+}
+
+/** A supervisor may still be starting for a directory s6-svscan was just told about. */
+const supervised = (name) => settles(join(scanDir, name), true, 5_000);
+
+// Wait for s6 to report the service down with its ./finish done: first for the
+// grace, then, once the group is killed, for a ./finish still in its own grace.
+const stopSteps = [
+  ["-d", stopGraceSeconds],
+  ["-K", stopGraceSeconds + 3],
+];
+const timedOut = 99;
+
+/**
+ * The one way a service is stopped. s6 TERMs the process ./run became; once
+ * that exits, ./finish ends the rest of its process group. A process that
+ * ignores TERM, or a shell whose trap waits for its child, never gets that far,
+ * so after the grace the whole group is killed.
+ */
+async function stop(name) {
+  // Marked down first, so a supervisor that is only now starting does not run it.
+  await writeFile(join(scanDir, name, "down"), "");
+  if (!(await supervised(name))) return;
+  for (const [signal, seconds] of stopSteps)
+    try {
+      await svc(name, "-wD", "-T", String(seconds * 1_000), signal);
+      return;
+    } catch (error) {
+      if (error.code !== timedOut) throw error;
+    }
+  throw new ServiceStuckError("still running after TERM and KILL");
+}
+
+const noSupervisor = (directory) =>
+  new Error(`timed out waiting for the supervisor of ${directory}`);
+
+/** Start a service, whether s6-svscan has only just seen it or it was stopped. */
+async function start(name) {
+  await rm(join(scanDir, name, "down"), { force: true });
+  if (!(await supervised(name))) throw noSupervisor(name);
+  await svc(name, "-u");
+}
+
+/** Wait for a retired logger's supervisor to go; whether it did. */
+async function loggerEnds(log) {
+  const directory = join(scanDir, log);
+  if (await settles(directory, false, 1_000)) return true;
+  // The logger reads until every writer is gone, and a process that left the
+  // service's group can hold its output open for good.
+  try {
+    await svc(log, "-k");
+  } catch (error) {
+    if (await listening(directory)) throw error;
+  }
+  return await settles(directory, false, 5_000);
+}
+
+/**
+ * Stop a service, then take its directory out of the scan so s6-svscan ends its
+ * supervisor and its logger's. Deleting it under them would leave the logger
+ * holding the log, and a service added again by that name might never start.
+ */
+async function remove(name) {
+  await stop(name);
+  const retired = `.removed-${name}`;
+  const directory = join(scanDir, retired);
+  await rm(directory, { recursive: true, force: true });
+  await rename(join(scanDir, name), directory);
+  await run("s6-svscanctl", ["-an", scanDir]);
+  if (!(await settles(directory, false, 5_000))) throw noSupervisor(name);
+  if (!(await loggerEnds(join(retired, "log"))))
+    throw noSupervisor(`${name}'s logger`);
+  await rm(directory, {
+    recursive: true,
+    force: true,
+    maxRetries: 10,
+    retryDelay: 100,
+  });
+}
+
+/** Run one step per service, so one that fails never holds up the others. */
+async function forEachService(names, step, failed) {
+  await Promise.all(
+    names.map(async (name) => {
+      try {
+        await step(name);
+      } catch (error) {
+        console.error(`fungi-services: ${name}:`, error);
+        failed.push({ name, ...failureOf(error) });
+      }
+    }),
+  );
 }
 
 async function put(path, text, mode) {
@@ -82,19 +194,6 @@ async function put(path, text, mode) {
   await rename(temporary, path);
 }
 
-// A stop is not done until the program is gone: wait for s6 to report the
-// service down, so a caller that reads status next never sees a stopping one.
-const stopWait = ["-wD", "-T", "10000"];
-const controlFlags = {
-  "-u": ["-u"],
-  "-ut": ["-ut"],
-  "-t": ["-t"],
-  "-d": [...stopWait, "-d"],
-  "-dx": [...stopWait, "-dx"],
-};
-const control = (name, command) =>
-  run("s6-svc", [...controlFlags[command], join(scanDir, name)]);
-
 async function apply(input) {
   const logRoot = join(scanDir, ".logs");
   await mkdir(logRoot, { recursive: true });
@@ -102,28 +201,53 @@ async function apply(input) {
     workspace,
     logRoot,
   });
-  for (const name of plan.remove) {
-    // Stop the program and its supervisor before the directory goes.
-    await stopSupervisor(name);
-    // The exiting supervisor may still be writing its status files.
-    await rm(join(scanDir, name), {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 100,
-    });
-  }
-  for (const file of plan.write) {
+  const failed = [];
+  const worked = (name) => !failed.some((failure) => failure.name === name);
+  await Promise.all([
+    forEachService(plan.remove, remove, failed),
+    forEachService(plan.stop, stop, failed),
+  ]);
+  // A service that would not stop keeps its old files, so the next apply still
+  // sees the change and tries again.
+  const write = plan.write.filter(({ name }) => worked(name));
+  for (const file of write) {
     const directory = join(scanDir, file.name);
     await mkdir(join(directory, "log"), { recursive: true });
     await put(join(directory, "run"), file.run, 0o755);
+    await put(join(directory, "finish"), file.finish, 0o755);
+    await put(join(directory, "timeout-finish"), file.timeoutFinish, 0o644);
     await put(join(directory, "log", "run"), file.logRun, 0o755);
     if (file.down === null) await rm(join(directory, "down"), { force: true });
     else await writeFile(join(directory, "down"), file.down);
   }
   await run("s6-svscanctl", ["-an", scanDir]);
-  for (const { name, command } of plan.control) await control(name, command);
-  return plan;
+  await forEachService(plan.start.filter(worked), start, failed);
+  return {
+    applied: write.map(({ name }) => name).filter(worked),
+    removed: plan.remove.filter(worked),
+    failed,
+  };
+}
+
+async function restart(name) {
+  const failed = [];
+  await forEachService(
+    [name],
+    async () => {
+      await stop(name);
+      await start(name);
+    },
+    failed,
+  );
+  return { restarted: name, failed };
+}
+
+/** Print what was done. Services that failed go last on stderr, by name. */
+function report({ failed, ...done }) {
+  process.stdout.write(`${JSON.stringify(done)}\n`);
+  if (failed.length === 0) return;
+  console.error(JSON.stringify({ failed }));
+  process.exitCode = 1;
 }
 
 /** Live state of every service s6 supervises, as JSON. */
@@ -167,21 +291,14 @@ if (!(
 try {
   if (operation === "apply") {
     const input = applyInputSchema.parse(JSON.parse(await readStdin()));
-    const plan = await apply(input);
-    process.stdout.write(
-      `${JSON.stringify({ applied: plan.write.map(({ name }) => name), removed: plan.remove })}\n`,
-    );
+    report(await apply(input));
   } else if (operation === "status")
     process.stdout.write(`${JSON.stringify(await status())}\n`);
   else if (operation === "logs")
     process.stdout.write(
       `${JSON.stringify(await logs(extra[0], Number(extra[1])))}\n`,
     );
-  else {
-    // TERM ends the service and the supervisor, which wants it up, starts it again.
-    await control(extra[0], "-t");
-    process.stdout.write(`${JSON.stringify({ restarted: extra[0] })}\n`);
-  }
+  else report(await restart(extra[0]));
 } catch (error) {
   console.error("fungi-services:", error);
   // The last line: the kind of failure, then the last line the command wrote.

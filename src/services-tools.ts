@@ -10,6 +10,7 @@ import { z } from "zod";
 import {
   applyDeclaredServices,
   ComputerServicesCommandError,
+  type FailedComputerService,
   type ServicesCommandResult,
 } from "./services-apply.js";
 import type {
@@ -23,6 +24,8 @@ export type ServicesRuntime = Readonly<{
   /** True only while a hosted runtime is running; asking never starts one. */
   awake: () => Promise<boolean>;
   run: (command: string) => Promise<ServicesCommandResult>;
+  /** Record a service that could not be stopped or started, by name. */
+  report: (failed: FailedComputerService) => void;
 }>;
 
 export type ComputerServiceView = z.output<typeof computerServiceViewSchema>;
@@ -44,10 +47,11 @@ async function command(
   runtime: ServicesRuntime,
   operation: string,
   text: string,
+  service?: string,
 ): Promise<string> {
   const result = await runtime.run(text);
   if (result.status !== "completed" || result.exitCode !== 0)
-    throw new ComputerServicesCommandError(operation, result);
+    throw new ComputerServicesCommandError(operation, result, service);
   return result.stdout;
 }
 
@@ -55,11 +59,16 @@ async function command(
 async function applyWhileAwake(
   inventory: ComputerServiceInventory,
   runtime: ServicesRuntime,
+  service: string,
 ): Promise<boolean> {
   if (!(await runtime.awake())) return false;
   await applyDeclaredServices({
     inventory,
     run: (text) => runtime.run(text),
+    report: (failed) => {
+      runtime.report(failed);
+    },
+    service,
     whenEmpty: "run",
   });
   return true;
@@ -116,7 +125,7 @@ export async function declareService(
   declaredBy: string,
 ): Promise<ComputerServiceView> {
   const service = inventory.declare(input, declaredBy);
-  await applyWhileAwake(inventory, runtime);
+  await applyWhileAwake(inventory, runtime, service.name);
   return viewOf(inventory, runtime, service);
 }
 
@@ -128,7 +137,7 @@ export async function setServiceEnabled(
   enabled: boolean,
 ): Promise<ComputerServiceView> {
   const service = inventory.setEnabled(name, enabled);
-  await applyWhileAwake(inventory, runtime);
+  await applyWhileAwake(inventory, runtime, name);
   return viewOf(inventory, runtime, service);
 }
 
@@ -141,9 +150,9 @@ export async function restartService(
   const before = inventory.get(name);
   if (before === undefined) throw new ComputerServiceNotFoundError(name);
   const service = inventory.setEnabled(name, true);
-  if (await applyWhileAwake(inventory, runtime))
+  if (await applyWhileAwake(inventory, runtime, name))
     if (before.enabled)
-      await command(runtime, "restart", `fungi-services restart ${name}`);
+      await command(runtime, "restart", `fungi-services restart ${name}`, name);
   return viewOf(inventory, runtime, service);
 }
 
@@ -154,7 +163,7 @@ export async function removeService(
   name: string,
 ): Promise<{ name: string; removed: true }> {
   inventory.remove(name);
-  await applyWhileAwake(inventory, runtime);
+  await applyWhileAwake(inventory, runtime, name);
   return { name, removed: true };
 }
 

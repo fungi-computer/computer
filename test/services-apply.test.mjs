@@ -39,6 +39,8 @@ function sqliteStorage() {
   };
 }
 
+const unexpected = (failed) =>
+  assert.fail(`reported a failed service: ${failed.name}`);
 const done = { status: "completed", exitCode: 0, stderr: "" };
 
 test("a runtime start applies every declaration, enabled or stopped, in one command", async () => {
@@ -57,6 +59,7 @@ test("a runtime start applies every declaration, enabled or stopped, in one comm
   assert.equal(
     await applyDeclaredServices({
       inventory: services,
+      report: unexpected,
       run: (command) => {
         commands.push(command);
         return Promise.resolve(done);
@@ -93,6 +96,7 @@ test("nothing declared runs nothing: a new runtime's scan directory is already e
   assert.equal(
     await applyDeclaredServices({
       inventory: services,
+      report: unexpected,
       run: () => {
         ran += 1;
         return Promise.resolve(done);
@@ -113,6 +117,7 @@ test("a failed apply is a typed error carrying the command's own reason", async 
     await assert.rejects(
       applyDeclaredServices({
         inventory: services,
+        report: unexpected,
         run: () => Promise.resolve(result),
       }),
       (error) =>
@@ -120,6 +125,39 @@ test("a failed apply is a typed error carrying the command's own reason", async 
         error.message.includes(result.status) &&
         error.message.includes(result.stderr),
     );
+});
+
+test("services that failed are each reported by name, and fail only an apply run for one of them", async () => {
+  const services = new ComputerServiceInventory(sqliteStorage(), () => 1);
+  services.declare({ name: "web", command: "true" }, "owner:a");
+  const failed = [
+    { name: "web", failure: "stuck", detail: "still running" },
+    { name: "api", failure: "refused", detail: "unable to control" },
+  ];
+  const apply = async (service) => {
+    const reported = [];
+    const outcome = await applyDeclaredServices({
+      inventory: services,
+      service,
+      report: (one) => reported.push(one),
+      run: () =>
+        Promise.resolve({
+          status: "completed",
+          exitCode: 1,
+          stdout: "",
+          stderr: `fungi-services: web: Error\n${JSON.stringify({ failed })}\n`,
+        }),
+    }).catch((error) => error);
+    assert.deepEqual(reported, failed);
+    return outcome;
+  };
+  // A wake, and a change to a service that worked.
+  assert.equal(await apply(undefined), "applied");
+  assert.equal(await apply("other"), "applied");
+  const error = await apply("api");
+  assert.ok(error instanceof ComputerServicesApplyError);
+  assert.equal(error.service, "api");
+  assert.match(error.message, /service api .*refused.*unable to control/u);
 });
 
 test("the command carries non-ASCII declarations as inert base64", () => {
@@ -142,6 +180,7 @@ test("service ports are re-admitted before the command runs", async () => {
   storage.database.exec("DELETE FROM computer_exposed_ports");
   await applyDeclaredServices({
     inventory: services,
+    report: unexpected,
     run: () => {
       const owner = storage.database
         .prepare(
