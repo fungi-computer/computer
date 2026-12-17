@@ -661,8 +661,12 @@ export class FleetLifecycle {
   }
 
   /**
-   * Whether the host saw no traffic to this VM for the idle window: an SSH
-   * session or a served port keeps it up although the Hub saw nothing.
+   * Whether the guest did no CPU work for the idle window. vmd moves a VM's
+   * `lastActive` only while its cgroup uses a real share of a CPU (a build, an
+   * npm install, a docker pull), so work started in a terminal that has since
+   * closed, or an Agent's `cmd &`, keeps the VM up. Network bytes never count:
+   * a guest that only polls or waits sleeps. SSH, terminal and preview traffic
+   * reach the Hub itself.
    */
   private async quietOnHost(
     backing: HostedBacking,

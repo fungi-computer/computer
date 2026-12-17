@@ -1,5 +1,20 @@
 # @fungi.computer/computer
 
+## 0.24.44
+
+### Patch Changes
+
+- Changes since 0.24.43:
+
+  - fix(computer): count guest CPU work, not guest network bytes, as VM activity
+
+- Updated dependencies
+  - @fungi.computer/watchdog@0.2.4
+  - @fungi.computer/knapsack@0.4.66
+  - @fungi.computer/agar@0.44.3
+  - @fungi.computer/computer-contract@0.6.45
+  - @fungi.computer/seam@0.2.18
+
 ## 0.24.43
 
 ### Patch Changes
