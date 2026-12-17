@@ -1,5 +1,18 @@
 # @fungi.computer/computer
 
+## 0.24.45
+
+### Patch Changes
+
+- Changes since 0.24.44:
+
+  - fix(computer): let a stop proceed when the host cannot report guest activity
+  - fix(computer): bill guest work on every stop and exit path
+  - fix(computer): bill the time guest work keeps a VM awake
+
+- Updated dependencies
+  - @fungi.computer/agar@0.44.4
+
 ## 0.24.44
 
 ### Patch Changes

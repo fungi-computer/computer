@@ -379,6 +379,7 @@ export class FleetLifecycle {
     if (this.hasPendingOperations) return { error: "busy" };
     const hosted = this.ports.backend.requireHostedRoute();
     this.usage.ensure();
+    await this.recordOpenGuestActivity();
     if (await this.ports.backend.containerRunning(hosted.backing)) {
       await this.destroyRuntime(
         hosted.backing,
@@ -661,27 +662,29 @@ export class FleetLifecycle {
   }
 
   /**
-   * Whether the guest did no CPU work for the idle window. vmd moves a VM's
-   * `lastActive` only while its cgroup uses a real share of a CPU (a build, an
-   * npm install, a docker pull), so work started in a terminal that has since
-   * closed, or an Agent's `cmd &`, keeps the VM up. Network bytes never count:
-   * a guest that only polls or waits sleeps. SSH, terminal and preview traffic
-   * reach the Hub itself.
+   * Fold the guest's own activity into the Hub's. vmd moves a VM's `lastActive`
+   * while its cgroup uses a real share of a CPU (a build, an npm install, a
+   * docker pull) or moves data at a real rate (a download), so work started in
+   * a terminal that has since closed, or an Agent's `cmd &`, keeps the VM up.
+   * A guest that only polls or waits sleeps. SSH, terminal and preview traffic
+   * reach the Hub itself. Recording it as Hub activity keeps one clock for the
+   * idle window and for billing, which never runs past it. Every observation
+   * and every stop records it first, so no exit leaves guest work unbilled.
    */
-  private async quietOnHost(
+  private async recordGuestActivity(
+    runtimeId: string,
     backing: HostedBacking,
     now: number,
-  ): Promise<boolean> {
-    if (backing.kind !== "on-box-vm") return true;
+  ): Promise<void> {
+    if (backing.kind !== "on-box-vm") return;
     const inventory = await this.ports.backend
       .onBoxVmHost(backing.hostId)
       .inventory();
     const vm = inventory.find(
       (entry) => entry.id === this.ports.backend.state.id.toString(),
     );
-    return (
-      vm === undefined || now - vm.lastActive >= computerContainerSleepAfterMs
-    );
+    if (vm?.runtimeId !== runtimeId) return;
+    this.usage.touchActivity(backing, Math.min(vm.lastActive, now));
   }
 
   /** Whether an idle runtime has passed its sleep window. */
@@ -698,6 +701,10 @@ export class FleetLifecycle {
     allowIdleSleep: boolean,
   ): Promise<{ running: boolean; at: number }> {
     const now = Date.now();
+    // Only an idle stop may rely on this read; a stop already under way must
+    // not be blocked by a host that cannot answer it.
+    if (allowIdleSleep) await this.recordGuestActivity(runtimeId, backing, now);
+    else await this.recordGuestActivityBestEffort(runtimeId, backing, now);
     const { running, exitedAt } = await this.readRuntime(
       runtimeId,
       backing,
@@ -720,8 +727,7 @@ export class FleetLifecycle {
       allowIdleSleep &&
       running &&
       !this.hasPendingOperations &&
-      this.sleepDue(runtimeId, now) &&
-      (await this.quietOnHost(backing, now))
+      this.sleepDue(runtimeId, now)
     ) {
       if (this.ports.idleStop !== undefined) {
         await this.ports.idleStop(runtimeId);
@@ -768,13 +774,9 @@ export class FleetLifecycle {
       .open()
       .find((runtime) => runtime.runtimeId === runtimeId);
     const now = Date.now();
-    if (
-      row === undefined ||
-      this.hasPendingOperations ||
-      !this.sleepDue(runtimeId, now) ||
-      !(await this.quietOnHost(row.backing, now))
-    )
-      return;
+    if (row === undefined || this.hasPendingOperations) return;
+    await this.recordGuestActivity(runtimeId, row.backing, now);
+    if (!this.sleepDue(runtimeId, now)) return;
     await this.destroyRuntime(row.backing, "Computer idle timeout");
     this.ports.backend.endedByIdleSleep(attachedBackendId(row.backing));
     this.usage.observe(runtimeId, {
@@ -937,8 +939,37 @@ export class FleetLifecycle {
     return runningBackings;
   }
 
+  /** Record guest activity for every open runtime before one is destroyed; best-effort, so an unreachable host never blocks a stop. */
+  private async recordOpenGuestActivity(): Promise<void> {
+    const now = Date.now();
+    for (const row of this.usage.open())
+      await this.recordGuestActivityBestEffort(row.runtimeId, row.backing, now);
+  }
+
+  /**
+   * A stop must still destroy the VM when the host cannot say what the guest
+   * did; the time since the Hub's last activity then goes unrecorded.
+   */
+  private async recordGuestActivityBestEffort(
+    runtimeId: string,
+    backing: HostedBacking,
+    now: number,
+  ): Promise<void> {
+    try {
+      await this.recordGuestActivity(runtimeId, backing, now);
+    } catch (cause) {
+      this.#facts.push({
+        kind: "diagnostic",
+        event: "computer_guest_activity_unreadable",
+        code: "guest_activity",
+        cause,
+      });
+    }
+  }
+
   /** Stop requested backends; failures remain host-readable observations. */
   async stop(runningBackings: readonly HostedBacking[]): Promise<void> {
+    await this.recordOpenGuestActivity();
     const stopped = await Promise.allSettled(
       runningBackings.map((backing) =>
         this.destroyRuntime(
@@ -956,6 +987,7 @@ export class FleetLifecycle {
   /** Stop all known runtimes and report any still running. */
   async stopAll(reason: string): Promise<HostedBacking[]> {
     this.usage.ensure();
+    await this.recordOpenGuestActivity();
     const backings = this.usage.open().map(({ backing }) => backing);
     await Promise.all(
       backings.map((backing) =>
