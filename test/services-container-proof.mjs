@@ -369,13 +369,18 @@ export async function proveServices(
   const supervisor = (await exec(`pgrep -xf "s6-supervise web"`)).trim();
   assert.match(supervisor, /^[1-9]\d+$/u);
   await exec(`kill -STOP ${supervisor}`);
-  const refused = await apply([
+  const refusing = apply([
     { ...beside("other"), command: "sleep 601" },
     beside("fresh"),
   ]).then(
     () => assert.fail("a service that could not be stopped was not reported"),
     (error) => error,
   );
+  // That takes over 20 s. A command sent meanwhile waits for it.
+  await delay(1_000);
+  const waiting = exec("fungi-services restart other");
+  const refused = await refusing;
+  assert.deepEqual(JSON.parse(await waiting), { restarted: "other" });
   assert.equal(refused.code, 1);
   assert.deepEqual(JSON.parse(refused.stderr.trim().split("\n").at(-1)), {
     failed: [

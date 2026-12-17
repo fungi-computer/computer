@@ -1,5 +1,16 @@
 # @fungi.computer/computer
 
+## 0.24.48
+
+### Patch Changes
+
+- Changes since 0.24.47:
+
+  - fix(computer): let a second services command outwait a slow stop
+
+- @fungi.computer/knapsack@0.4.68
+  - @fungi.computer/computer-contract@0.6.48
+
 ## 0.24.47
 
 ### Patch Changes

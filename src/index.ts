@@ -1198,9 +1198,10 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         using run = await workspace.runtime.exec(command, {
           backend: target,
           encoding: "utf8",
-          // Longer than fungi-services may take for one service that will not
-          // stop: its lock, the stop grace, the kill and the supervisor's end.
-          timeoutMs: 60_000,
+          // Longer than fungi-services may take for a service that will not
+          // stop: up to 40 s for its lock, then about as long for the stop
+          // grace, the kill and the supervisors' end.
+          timeoutMs: 90_000,
         });
         const { status, exitCode, stdout, stderr } = await run.result();
         return { status, exitCode, stdout, stderr };

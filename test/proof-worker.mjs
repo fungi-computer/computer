@@ -9,7 +9,7 @@
 // and the seam configuration of a running computer-vmd: COMPUTER_VM_HOSTS,
 // COMPUTER_VM_SIGNING_KEY and COMPUTER_VM_DEFAULT_HOST.
 // See tooling/celld-platform/computer-vm/.
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import console from "node:console";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -17,6 +17,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { fileURLToPath, URL } from "node:url";
+import { promisify } from "node:util";
+import { unstable_readConfig as readWranglerConfig } from "wrangler";
 import { z } from "zod";
 import { installProofContainerTrap } from "../../../tooling/proof-containers/proof-janitor.mjs";
 import { scaledBudgetMs } from "../../../tooling/repository/scripts/proof-budget.mjs";
@@ -87,6 +89,32 @@ async function writeCelldProject(directory, main, hosted) {
     ].join("\n"),
     { mode: 0o600 },
   );
+}
+
+/**
+ * Fill Docker's build cache with the images `wrangler dev` is about to build.
+ * Wrangler reports its proxy ready while it still builds them, so a cold cache
+ * would spend the Worker's response budget on compiling.
+ */
+async function cacheContainerImages(wranglerConfig) {
+  const { containers = [] } = readWranglerConfig({
+    config: join(packageRoot, wranglerConfig),
+  });
+  for (const { image, image_build_context: context } of containers)
+    await promisify(execFile)(
+      "docker",
+      [
+        "build",
+        "--platform",
+        "linux/amd64",
+        "--output",
+        "type=cacheonly",
+        "--file",
+        image,
+        context,
+      ],
+      { maxBuffer: 16 * 1_024 * 1_024 },
+    );
 }
 
 function spawnRuntime(persistence, port, wranglerConfig) {
@@ -285,6 +313,7 @@ export async function proofWorkers(
 ) {
   if (!hosted && runtime !== "celld")
     throw new Error("An unhosted light-shell proof requires celld");
+  if (runtime === "wrangler") await cacheContainerImages(wranglerConfig);
   const persistence = await mkdtemp(join(tmpdir(), `botanical-${label}-`));
   if (runtime === "celld") await writeCelldProject(persistence, main, hosted);
 

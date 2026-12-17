@@ -1,10 +1,11 @@
 #!/bin/sh
 # One command changes the services at a time: two applies at once would write and
-# stop the same directories. Node holds the lock (fd 9) until it exits.
+# stop the same directories. A second one waits long enough for the first to kill
+# a service and end its logger. Node holds the lock (fd 9) until it exits.
 case "$1" in
 apply | restart)
   exec 9>"${COMPUTER_SERVICES_DIR:-/var/cache/fungi-services}/.lock"
-  if ! flock -w 15 9; then
+  if ! flock -w 40 9; then
     echo '{"failure":"timeout","detail":"another services command is still running"}' >&2
     exit 1
   fi

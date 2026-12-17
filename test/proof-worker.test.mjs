@@ -165,7 +165,10 @@ test("startup output survives a worker whose detached child keeps its pipes open
     t.mock.restoreAll();
     syncBuiltinESMExports();
   });
-  const workers = await proofWorkers("startup-output");
+  const workers = await proofWorkers("startup-output", {
+    // No container, so nothing is built before the mocked Worker starts.
+    wranglerConfig: "test/fleet.wrangler.json",
+  });
   try {
     const starting = workers.start();
     // Port allocation is real, so wait for the captured child to be observed.
