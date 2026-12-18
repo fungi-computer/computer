@@ -38,6 +38,26 @@ const sh = (script, env = {}) =>
     env: { PATH: process.env.PATH, ...env },
   });
 
+/** Stop what outlived its service, by checked integer pid only. */
+function killLeaked(command) {
+  const leaked = spawnSync(
+    "pgrep",
+    ["-u", String(process.getuid()), "-f", `^${command}$`],
+    {
+      encoding: "utf8",
+    },
+  );
+  for (const line of leaked.stdout.split("\n"))
+    if (/^\d+$/u.test(line) && Number(line) > 1) {
+      try {
+        process.kill(Number(line), "SIGKILL");
+      } catch (cause) {
+        // Already gone between the listing and the signal.
+        if (cause?.code !== "ESRCH") throw cause;
+      }
+    }
+}
+
 test("a shell word keeps quotes, dollars, backticks, backslashes and newlines literal", () => {
   for (const text of [
     "plain",
@@ -183,13 +203,18 @@ test("a TERM at any moment of startup never leaves the command running", async (
       while (process.hrtime.bigint() < until);
       await service.stop();
       assert.notEqual(
-        spawnSync("pgrep", ["-f", `^${command}$`]).status,
+        spawnSync("pgrep", [
+          "-u",
+          String(process.getuid()),
+          "-f",
+          `^${command}$`,
+        ]).status,
         0,
         `the command outlived its stopped service (attempt ${String(attempt)})`,
       );
     }
   } finally {
-    spawnSync("pkill", ["-f", `^${command}$`]);
+    killLeaked(command);
     rmSync(dir, { recursive: true, force: true });
   }
 });

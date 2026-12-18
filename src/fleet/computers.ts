@@ -45,6 +45,7 @@ export function createFleetComputers(
       inventory.read(computerId) === null ? null : backing.resolve(computerId),
     reserveSlot: slots.reserve,
     releaseSlot: slots.release,
+    heldSlot: slots.held,
     runningCount: slots.count,
   };
 }

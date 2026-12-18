@@ -155,3 +155,20 @@ test("an unknown stage string is dropped and a cyclic cause ends the walk", () =
     "the Computer did not wake (connect failed at stage=start, stage=restart)",
   );
 });
+
+test("a refused Computer probe proves that dispatch never happened", () => {
+  for (const hosted of [true, false]) {
+    const cause = Object.assign(new Error("private diagnostic"), {
+      name: "ComputerUnresponsiveError",
+    });
+    const result = describeCommandFailure({
+      stage: "dispatched",
+      cause,
+      secrets: [],
+      hosted,
+    });
+    assert.equal(result.kind, "not_started");
+    assert.match(result.output.stderr, /owner.*restart/i);
+    assert.doesNotMatch(result.output.stderr, /private diagnostic/);
+  }
+});

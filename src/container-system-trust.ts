@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { BackendHandle } from "@fungi.computer/cloudflare-computer";
 import {
   CloudflareContainerBackend,
@@ -8,13 +9,30 @@ import {
 export class SystemTrustContainerBackend extends CloudflareContainerBackend {
   readonly #intercepted: boolean;
 
-  constructor(options: CloudflareContainerBackendOptions) {
+  constructor(
+    options: CloudflareContainerBackendOptions,
+    private readonly storage: DurableObjectStorage,
+  ) {
     super(options);
     this.#intercepted = options.egress?.mode === "http-gateway";
   }
 
   override async connect(): Promise<BackendHandle> {
-    const handle = await super.connect();
+    const key = "computer:unresponsive:" + this.id;
+    let handle: BackendHandle;
+    try {
+      handle = await super.connect();
+    } catch (cause) {
+      const failure = z
+        .object({
+          code: z.literal("computer_unresponsive"),
+          runtimeId: z.string(),
+        })
+        .safeParse(cause);
+      if (failure.success) await this.storage.put(key, failure.data.runtimeId);
+      throw cause;
+    }
+    await this.storage.delete(key);
     if (!this.#intercepted) return handle;
     try {
       await installContainerSystemTrust(handle.rpc.shell);

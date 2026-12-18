@@ -130,6 +130,14 @@ test(
 test("a VM boots with vmd's sleep timer at its maximum and the Computer's size", async (t) => {
   const bodies = [];
   t.mock.method(globalThis, "fetch", async (_url, init) => {
+    assert.equal(init.headers.get("x-computer-vm-health"), "1");
+    if (init.method === "GET")
+      return globalThis.Response.json({
+        running: true,
+        runtimeId: "runtime-one",
+        healthy: false,
+        exit: null,
+      });
     bodies.push(JSON.parse(new globalThis.TextDecoder().decode(init.body)));
     return globalThis.Response.json({ runtimeId: "runtime-one" });
   });
@@ -142,12 +150,19 @@ test("a VM boots with vmd's sleep timer at its maximum and the Computer's size",
   );
   assert.deepEqual(await sized.start({}, false), { runtimeId: "runtime-one" });
   size = "small";
-  assert.deepEqual(await sized.restart({}, false), {
+  assert.deepEqual(await sized.restart({}, false, "runtime-one"), {
     runtimeId: "runtime-one",
   });
   assert.deepEqual(bodies, [
     { env: {}, enableInternet: false, sleepAfterMs: 86_400_000, size: "large" },
-    { env: {}, enableInternet: false, sleepAfterMs: 86_400_000, size: "small" },
+    {
+      env: {},
+      enableInternet: false,
+      sleepAfterMs: 86_400_000,
+      size: "small",
+      expectedRuntimeId: "runtime-one",
+      coldOnly: true,
+    },
   ]);
 });
 
@@ -284,5 +299,76 @@ test("the signed host status preserves the scratch-pool stop code and named caus
     globalThis.Response.json({ running: false, runtimeId: null, exit }),
   );
   assert.deepEqual(await host.exitInfo(), exit);
-  assert.deepEqual(await host.status(), { running: false, exit });
+  assert.deepEqual(await host.status(), {
+    running: false,
+    exit,
+    healthy: false,
+    runtimeId: null,
+  });
+});
+
+test("a VM restart refuses a different generation before sending a mutation", async (t) => {
+  const methods = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    methods.push(init.method);
+    return globalThis.Response.json({
+      running: true,
+      runtimeId: "new",
+      healthy: false,
+      exit: null,
+    });
+  });
+  const sized = new OnBoxVmContainerHost(
+    { hostId: "hel1", origin: "https://box.example" },
+    env,
+    "a".repeat(64),
+    () => "small",
+  );
+  await assert.rejects(sized.restart({}, false, "old"), /changed/);
+  assert.deepEqual(methods, ["GET"]);
+});
+
+test("a worker can connect to an old supervisor but cannot discard there", async (t) => {
+  let status = 404;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    if (init.method === "GET") {
+      assert.equal(init.headers.get("x-computer-vm-health"), "1");
+      return globalThis.Response.json({
+        running: true,
+        exit: null,
+        runtimeId: "first",
+      });
+    }
+    return new globalThis.Response(null, { status });
+  });
+  await host.markHealthy("first");
+  assert.equal(await host.discardForRestart("first"), false);
+  assert.equal((await host.status()).healthy, true);
+  status = 503;
+  await assert.rejects(host.markHealthy("first"), { status });
+  await assert.rejects(host.discardForRestart("first"), { status });
+});
+
+test("a health-aware supervisor refusing the signed health update blocks connect", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push(init.method);
+    if (init.method === "POST") {
+      assert.ok(url.endsWith("/healthy"));
+      return new globalThis.Response(null, { status: 404 });
+    }
+    assert.equal(init.headers.get("x-computer-vm-health"), "1");
+    return globalThis.Response.json({
+      running: true,
+      runtimeId: "first",
+      healthy: false,
+      exit: null,
+    });
+  });
+  await assert.rejects(host.markHealthy("first"), {
+    name: "OnBoxVmUnavailableError",
+    operation: "healthy",
+    status: 404,
+  });
+  assert.deepEqual(calls, ["POST", "GET"]);
 });

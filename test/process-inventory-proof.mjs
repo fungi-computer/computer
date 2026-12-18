@@ -316,6 +316,19 @@ test("an idle sleep ends only that backend's running commands, with its reason",
     false,
   );
   inventory.endedByIdleSleep("container");
+  const restarted = start("container", "sleep 30");
+  inventory.endedByRestart("container");
+  assert.equal(inventory.get(restarted.id)?.state, "exited");
+  assert.equal(inventory.get(restarted.id)?.endedReason, null);
+  assert.deepEqual(
+    storage.sql
+      .exec(
+        "SELECT ended_reason FROM computer_processes WHERE id = ?",
+        restarted.id,
+      )
+      .toArray(),
+    [{ ended_reason: null }],
+  );
   assert.equal(inventory.hasRunning("container", since), false);
   assert.equal(inventory.hasRunning("local-abcdefghijklmnop", since), true);
 

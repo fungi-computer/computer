@@ -45,7 +45,10 @@ export class ComputerStartDisconnectedError extends Error {
 
 /** Runtime observations consumed by the host; never host callbacks. */
 export type FleetLifecycleFact =
-  | Readonly<{ kind: "reservation.release" | "reservation.monitor" }>
+  | Readonly<{
+      kind: "reservation.release" | "reservation.monitor";
+      token: string | null;
+    }>
   | Readonly<{
       kind: "diagnostic";
       event: string;
@@ -461,6 +464,7 @@ export class FleetLifecycle {
     backing: HostedBacking,
     run: () => Promise<T>,
   ): Promise<T> {
+    const token = this.usage.slotToken();
     await this.awaitRuntimeMaintenance();
     if (
       checkComputerGrant(grant, {
@@ -479,10 +483,14 @@ export class FleetLifecycle {
       this.#lastHostedActivity = Date.now();
       this.usage.touchActivity(backing, this.#lastHostedActivity);
       if (backing.kind === "on-box-vm") {
-        if (!this.usage.hasOpen(backing))
-          this.#facts.push({ kind: "reservation.release" });
-      } else {
+        if (this.#hostedOperations === 0 && !this.usage.hasOpen(backing))
+          this.#facts.push({ kind: "reservation.release", token });
+      } else if (
+        this.#hostedOperations === 0 ||
+        this.ports.backend.state.container?.running
+      ) {
         this.#facts.push({
+          token,
           kind: this.ports.backend.state.container?.running
             ? "reservation.monitor"
             : "reservation.release",
@@ -563,6 +571,7 @@ export class FleetLifecycle {
   private async finishVmRecycle(): Promise<void> {
     for (const row of this.usage.pendingRecycles()) {
       const backing = row.backing;
+      const token = this.usage.slotToken(row.runtimeId);
       const current = await this.ports.backend
         .onBoxVmHost(backing.hostId)
         .state();
@@ -584,7 +593,10 @@ export class FleetLifecycle {
         this.#hostedOperations === 0 &&
         !this.usage.hasAnyOpen()
       )
-        this.#facts.push({ kind: "reservation.release" });
+        this.#facts.push({
+          kind: "reservation.release",
+          token,
+        });
       this.usage.finishRecycle(row.runtimeId);
     }
   }
@@ -634,7 +646,7 @@ export class FleetLifecycle {
         await this.armRuntimeWatch(Date.now() + vmRecycleQuietMs);
         const started = await this.ports.backend
           .hostedContainerHost(backing)
-          .restart({}, false);
+          .restart({}, false, row.runtimeId);
         this.#recycleRuntimeId = started.runtimeId;
         await this.finishVmRecycle();
         await this.ports.backend.syncRecycledWorkspace(backing);
@@ -775,6 +787,7 @@ export class FleetLifecycle {
       .find((runtime) => runtime.runtimeId === runtimeId);
     const now = Date.now();
     if (row === undefined || this.hasPendingOperations) return;
+    const token = this.usage.slotToken(runtimeId);
     await this.recordGuestActivity(runtimeId, row.backing, now);
     if (!this.sleepDue(runtimeId, now)) return;
     await this.destroyRuntime(row.backing, "Computer idle timeout");
@@ -784,7 +797,10 @@ export class FleetLifecycle {
       at: this.billedThrough(runtimeId, now),
     });
     if (!this.usage.hasAnyOpen())
-      this.#facts.push({ kind: "reservation.release" });
+      this.#facts.push({
+        kind: "reservation.release",
+        token,
+      });
   }
 
   /** Accept only an exit for the currently open runtime on its pinned backing. */
@@ -918,6 +934,7 @@ export class FleetLifecycle {
   private async observeOpenRuntimes(
     allowIdleSleep = true,
   ): Promise<HostedBacking[]> {
+    const token = this.usage.slotToken();
     const open = this.usage.open();
     const runningBackings: HostedBacking[] = [];
     for (const [index, row] of open.entries()) {
@@ -935,7 +952,7 @@ export class FleetLifecycle {
       this.#hostedOperations === 0 &&
       runningBackings.length === 0
     )
-      this.#facts.push({ kind: "reservation.release" });
+      this.#facts.push({ kind: "reservation.release", token });
     return runningBackings;
   }
 

@@ -1,17 +1,111 @@
 import { getWorkspace } from "@fungi.computer/cloudflare-computer";
+import { computerFileWriteRefusalReply } from "@fungi.computer/computer-contract";
 import { z } from "zod";
+import type { HostedBacking } from "../src/computer-backends.js";
 import { createWorkspaceFilesPort } from "../src/files.js";
 import { ComputerDO, type ComputerNamespace } from "../src/index.js";
 
+const missingPath = z.object({ code: z.literal("ENOENT") });
+
 /** Real SQLite Workspace and leased SDK stub; no execution backend is needed. */
 export class FilesRpcProof extends ComputerDO {
-  protected override attachedBackends() {
-    return [];
+  #guest: "absent" | "ahead" | "unreadable" = "absent";
+
+  /** No backend, until a proof runs the stand-in container below. */
+  protected override attachedBackends(): HostedBacking[] {
+    return this.#guest === "absent" ? [] : [{ kind: "platform-container" }];
+  }
+
+  /**
+   * Stand in for a running container: `ahead` holds a file the Workspace has
+   * not pulled yet, `unreadable` fails its pull.
+   */
+  runGuest(guest: "absent" | "ahead" | "unreadable"): Promise<void> {
+    this.#guest = guest;
+    return Promise.resolve();
+  }
+  protected override hostedRoute() {
+    const backing: HostedBacking = { kind: "platform-container" };
+    return this.#guest === "absent"
+      ? undefined
+      : { id: "platform-container", backing };
+  }
+  protected override containerRunning(): Promise<boolean> {
+    return Promise.resolve(this.#guest !== "absent");
+  }
+  protected override async readyWorkspace() {
+    const workspace = await super.readyWorkspace();
+    workspace.push = () => Promise.resolve(0);
+    workspace.pull = async () => {
+      if (this.#guest === "unreadable") throw new Error("guest unreadable");
+      await workspace.fs.writeFile("/new/guest.txt", "from the guest");
+      return { applied: 1, skipped: [] };
+    };
+    return workspace;
+  }
+
+  /**
+   * Fail every new file content as SQLite does at a Durable Object's size
+   * limit, which a test cannot reach by writing.
+   */
+  fillStorage(): Promise<void> {
+    this.state.storage.sql.exec(
+      "CREATE TRIGGER proof_full BEFORE INSERT ON vfs_chunks BEGIN SELECT RAISE(ABORT, 'database or disk is full: SQLITE_FULL'); END",
+    );
+    return Promise.resolve();
+  }
+
+  /** The revisions of the deletes recorded at and under `folder`. */
+  deleteRevisions(folder: string): Promise<number[]> {
+    return Promise.resolve(
+      this.state.storage.sql
+        .exec<{ rev: number }>(
+          "SELECT DISTINCT rev FROM vfs_changes WHERE op = 'delete' AND (path = ? OR path LIKE ?)",
+          folder,
+          `${folder}/%`,
+        )
+        .toArray()
+        .map((row) => row.rev),
+    );
+  }
+
+  /**
+   * Mark a folder that already has files as a read-only mount, then restart:
+   * the Workspace reads its mounts once per instance.
+   */
+  async mountReadOnly(root: string): Promise<void> {
+    this.state.storage.sql.exec(
+      "INSERT INTO _vfs_mounts (root, kind, mode, indexed) VALUES (?, 'proof', 'read-only', 1)",
+      root,
+    );
+    await this.state.storage.sync();
+    this.state.abort("read-only mount staged");
   }
 }
 
+/** Workers RPC carries byte streams only. */
+function byteStream(text: string): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    type: "bytes",
+    start(controller: ReadableByteStreamController) {
+      controller.enqueue(new TextEncoder().encode(text));
+      controller.close();
+    },
+  });
+}
+
+type FilesNamespace = Readonly<{
+  getByName(
+    name: string,
+  ): ReturnType<ComputerNamespace["getByName"]> &
+    Pick<
+      FilesRpcProof,
+      "deleteRevisions" | "fillStorage" | "mountReadOnly" | "runGuest"
+    >;
+}>;
+
 export default {
-  async fetch(request: Request, env: { FILES: ComputerNamespace }) {
+  async fetch(request: Request, env: { FILES: FilesNamespace }) {
     const computer = env.FILES.getByName("files-rpc");
     using workspace = await getWorkspace(computer);
     await workspace.fs.writeFile("/visible.txt", "visible");
@@ -133,6 +227,59 @@ export default {
       const directory = await attempt({ path: "/gone/Folder" });
       const afterDirectory = await tree();
       const relative = await attempt({ path: "gone/b.png" });
+      // A folder with nested folders, and links to a file and a folder that
+      // live outside it.
+      await workspace.fs.mkdir("/kept/inner", { recursive: true });
+      await workspace.fs.writeFile("/kept/inner/target.png", "target");
+      await workspace.fs.mkdir("/gone/Folder/deep/deeper", {
+        recursive: true,
+      });
+      await workspace.fs.writeFile("/gone/Folder/deep/deeper/d.png", "d");
+      await workspace.fs.symlink(
+        "/kept/inner/target.png",
+        "/gone/Folder/file-link",
+      );
+      await workspace.fs.symlink("/kept/inner", "/gone/Folder/folder-link");
+      await workspace.fs.symlink("/kept/inner", "/gone/top-link");
+      const recursive = await attempt({
+        path: "/gone/Folder",
+        recursive: true,
+      });
+      const link = await attempt({ path: "/gone/top-link", recursive: true });
+      const afterRecursive = await tree();
+      const target = await workspace.fs.readFile(
+        "/kept/inner/target.png",
+        "utf8",
+      );
+      const rootRefused = await attempt({ path: "/", recursive: true });
+      const rootByDots = await attempt({ path: "/gone/..", recursive: true });
+      const afterRoot = await tree();
+      // The folder Agents work in, by its name, through a link above it,
+      // and as a move's source.
+      await workspace.fs.mkdir("/workspace/project", { recursive: true });
+      await workspace.fs.writeFile("/workspace/project/keep.txt", "keep");
+      await workspace.fs.symlink("/", "/up");
+      const workspaceRefused = await attempt({
+        path: "/workspace",
+        recursive: true,
+      });
+      const workspaceByLink = await attempt({
+        path: "/up/workspace",
+        recursive: true,
+      });
+      const workspaceMove = await computer
+        .call("move", { from: "/workspace", to: "/elsewhere" })
+        .then(
+          (ok) => ({ ok }),
+          (error: unknown) => ({
+            refused: error instanceof Error ? error.message : "?",
+          }),
+        );
+      const workspaceKept = await workspace.fs.readFile(
+        "/workspace/project/keep.txt",
+        "utf8",
+      );
+      const folderRevisions = await computer.deleteRevisions("/gone/Folder");
       return Response.json({
         file,
         afterFile,
@@ -140,6 +287,152 @@ export default {
         directory,
         afterDirectory,
         relative,
+        recursive,
+        link,
+        afterRecursive,
+        target,
+        rootRefused,
+        rootByDots,
+        afterRoot,
+        workspaceRefused,
+        workspaceByLink,
+        workspaceMove,
+        workspaceKept,
+        folderRevisions,
+      });
+    }
+    if (path === "/remove-mounted") {
+      const mounted = env.FILES.getByName("files-rpc-mounted");
+      {
+        using before = await getWorkspace(mounted);
+        await before.fs.mkdir("/work/a", { recursive: true });
+        await before.fs.mkdir("/work/z-mount");
+        await before.fs.writeFile("/work/a/one.txt", "one");
+        await before.fs.writeFile("/work/z-mount/two.txt", "two");
+      }
+      // The restart it asks for rejects this call.
+      const staged = await mounted.mountReadOnly("/work/z-mount").then(
+        () => "still running",
+        () => "restarted",
+      );
+      const again = env.FILES.getByName("files-rpc-mounted");
+      const refusals: string[] = [];
+      for (const target of ["/work", "/work/z-mount", "/work/z-mount/two.txt"])
+        refusals.push(
+          await again.call("remove", { path: target, recursive: true }).then(
+            () => "deleted",
+            (error: unknown) => (error instanceof Error ? error.message : "?"),
+          ),
+        );
+      using after = await getWorkspace(again);
+      return Response.json({
+        staged,
+        refusals,
+        tree: (await after.fs.find("/work", "**/*"))
+          .map((entry) => entry.path)
+          .sort(),
+      });
+    }
+    if (path === "/write-refusals") {
+      const refusing = env.FILES.getByName("files-rpc-refusing");
+      {
+        using before = await getWorkspace(refusing);
+        await before.fs.mkdir("/work/locked", { recursive: true });
+        await before.fs.mkdir("/plain");
+        await before.fs.writeFile("/work/locked/one.txt", "one");
+        await before.fs.writeFile("/work/open.txt", "one");
+      }
+      // The restart it asks for rejects this call.
+      const staged = await refusing.mountReadOnly("/work/locked").then(
+        () => "still running",
+        () => "restarted",
+      );
+      const again = env.FILES.getByName("files-rpc-refusing");
+      const refusal = (write: Promise<unknown>) =>
+        write.then(
+          () => "written",
+          (error: unknown) => ({
+            reply: computerFileWriteRefusalReply(error),
+            name: error instanceof Error ? error.name : "?",
+            missing: missingPath.safeParse(error).success,
+          }),
+        );
+      // Each of the three ways a host saves, against one path.
+      const save = async (target: string, expectedContent: string) => [
+        await refusal(again.call("write", { path: target, content: "two" })),
+        await refusal(again.writeFile({ path: target }, byteStream("two"))),
+        await refusal(
+          again.replaceFileIfUnchanged({
+            path: target,
+            expectedContent,
+            content: "two",
+          }),
+        ),
+      ];
+      const readOnly = await save("/work/locked/one.txt", "one");
+      const readOnlyFolder = await refusal(
+        again.call("mkdir", { path: "/work/locked/new", recursive: true }),
+      );
+      const missing = await save("/work/absent/one.txt", "one");
+      const folder = await refusal(
+        again.writeFile({ path: "/plain" }, byteStream("two")),
+      );
+      await again.fillStorage();
+      const full = await save("/work/open.txt", "one");
+      using after = await getWorkspace(again);
+      return Response.json({
+        staged,
+        readOnly,
+        readOnlyFolder,
+        missing,
+        folder,
+        full,
+        kept: [
+          await after.fs.readFile("/work/locked/one.txt", "utf8"),
+          await after.fs.readFile("/work/open.txt", "utf8"),
+        ],
+      });
+    }
+    if (path === "/exclusive") {
+      const create = (target: string, text: string) =>
+        computer
+          .writeFile({ path: target, exclusive: true }, byteStream(text))
+          .then(
+            () => "created",
+            (error: unknown) => (error instanceof Error ? error.message : "?"),
+          );
+      await workspace.fs.mkdir("/new/taken-folder", { recursive: true });
+      const first = await create("/new/a.txt", "first");
+      const second = await create("/new/a.txt", "second");
+      const folder = await create("/new/taken-folder", "folder");
+      const raced = await Promise.all([
+        create("/new/race.txt", "one"),
+        create("/new/race.txt", "two"),
+      ]);
+      // What a running container made, but the Workspace has not seen, is kept.
+      await computer.runGuest("ahead");
+      const guest = await create("/new/guest.txt", "upload");
+      const guestKept = await workspace.fs.readFile("/new/guest.txt", "utf8");
+      await computer.runGuest("unreadable");
+      const unreadable = await create("/new/unknown.txt", "upload");
+      const unreadableWrote = await workspace.fs.stat("/new/unknown.txt").then(
+        () => true,
+        () => false,
+      );
+      await computer.runGuest("absent");
+      const kept = await workspace.fs.readFile("/new/a.txt", "utf8");
+      await computer.writeFile({ path: "/new/a.txt" }, byteStream("replaced"));
+      return Response.json({
+        first,
+        second,
+        folder,
+        guest,
+        guestKept,
+        unreadable,
+        unreadableWrote,
+        raced: raced.sort(),
+        kept,
+        ordinary: await workspace.fs.readFile("/new/a.txt", "utf8"),
       });
     }
     return new Response(null, { status: 404 });

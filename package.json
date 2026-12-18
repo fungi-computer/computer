@@ -1,6 +1,6 @@
 {
   "name": "@fungi.computer/computer",
-  "version": "0.24.48",
+  "version": "0.25.0",
   "author": "Levi <levi@technomancy.dev>",
   "description": "Cloudflare Computer host for one durable Fungi Computer",
   "type": "module",
@@ -76,15 +76,15 @@
     "assemble:image": "node scripts/assemble-image.mjs"
   },
   "dependencies": {
-    "@fungi.computer/agar": "0.45.1",
+    "@fungi.computer/agar": "0.45.2",
     "@fungi.computer/cairn": "0.1.1",
-    "@fungi.computer/capnweb": "0.12.0-fungi.0",
-    "@fungi.computer/cloudflare-computer": "0.2.1-fungi.5",
-    "@fungi.computer/cordyceps": "0.5.0",
-    "@fungi.computer/knapsack": "0.4.68",
-    "@fungi.computer/seam": "0.2.18",
-    "@fungi.computer/watchdog": "0.2.4",
-    "@fungi.computer/computer-contract": "0.6.48",
+    "@fungi.computer/capnweb": "0.12.0-fungi.1",
+    "@fungi.computer/cloudflare-computer": "0.2.1-fungi.7",
+    "@fungi.computer/cordyceps": "0.5.1",
+    "@fungi.computer/knapsack": "0.4.69",
+    "@fungi.computer/seam": "0.2.19",
+    "@fungi.computer/watchdog": "0.2.5",
+    "@fungi.computer/computer-contract": "0.6.49",
     "effect": "4.0.2",
     "just-bash": "3.4.2",
     "zod": "4.4.3",
@@ -122,10 +122,7 @@
         "status": "not-applicable",
         "reason": "The real Worker-runtime test exercises the full container composition"
       },
-      "stranger": {
-        "status": "not-applicable",
-        "reason": "Computer runtime is a container image owner, not an installable library consumer fixture"
-      }
+      "stranger": "required"
     }
   },
   "license": "MIT"

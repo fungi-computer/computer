@@ -184,6 +184,7 @@ export const onBoxVmExitEventSchema = z.strictObject({
 export type OnBoxVmExitEvent = z.output<typeof onBoxVmExitEventSchema>;
 
 const vmStateSchema = z.strictObject({
+  healthy: z.boolean().exactOptional(),
   running: z.boolean(),
   runtimeId: z.string().min(1).max(128).nullable(),
   exit: exitSchema.nullable(),
@@ -208,6 +209,8 @@ export type OnBoxVmOperation =
   | "status"
   | "start"
   | "restart"
+  | "healthy"
+  | "discard"
   | "destroy"
   | "intercept"
   | "inventory"
@@ -245,10 +248,13 @@ export class OnBoxVmTimeoutError extends Data.TaggedError(
 /** The host service's request bodies: a boot, or one interception to install. */
 type VmRequestBody =
   | Readonly<Record<string, never>>
+  | Readonly<{ runtimeId: string }>
   | Readonly<{
       env: Record<string, string>;
       enableInternet: boolean;
       sleepAfterMs: number;
+      expectedRuntimeId?: string;
+      coldOnly?: boolean;
       size: ComputerSize;
     }>
   | Readonly<{ host: string; workspace: WorkspaceRef }>
@@ -280,6 +286,7 @@ async function signedVmRequest(
     ),
   });
   if (body !== undefined) headers.set("content-type", "application/json");
+  headers.set("x-computer-vm-health", "1");
   return body === undefined
     ? { method, headers }
     : { method, headers, body: bytes };
@@ -350,6 +357,7 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     operation: "start" | "restart",
     env: Record<string, string>,
     enableInternet: boolean,
+    restart?: { expectedRuntimeId: string; coldOnly: boolean },
   ) {
     if (this.#size === undefined)
       throw new Error("This on-box VM host was built without a Computer size");
@@ -358,6 +366,7 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
       enableInternet,
       sleepAfterMs: vmHostSleepBackstopMs,
       size: this.#size(),
+      ...restart,
     });
     return { runtimeId: started.runtimeId };
   }
@@ -371,8 +380,54 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     return this.#boot("start", env, enableInternet);
   }
 
-  restart(env: Record<string, string>, enableInternet: boolean) {
-    return this.#boot("restart", env, enableInternet);
+  async restart(
+    env: Record<string, string>,
+    enableInternet: boolean,
+    expectedRuntimeId: string,
+    coldOnly = true,
+  ) {
+    const current = await this.state();
+    if (
+      !current.running ||
+      !expectedRuntimeId ||
+      current.runtimeId !== expectedRuntimeId ||
+      (coldOnly && current.healthy !== false)
+    )
+      throw new Error("The Computer changed before restart. Try again.");
+    return this.#boot("restart", env, enableInternet, {
+      expectedRuntimeId,
+      coldOnly,
+    });
+  }
+
+  async markHealthy(runtimeId: string) {
+    try {
+      await this.#call("healthy", z.strictObject({ ok: z.literal(true) }), {
+        runtimeId,
+      });
+    } catch (cause) {
+      if (!(cause instanceof OnBoxVmUnavailableError && cause.status === 404))
+        throw cause;
+      // A refused signature also returns 404. Only an old supervisor
+      // omits health from a successful state read.
+      if ("healthy" in (await this.state())) throw cause;
+    }
+  }
+
+  async discardForRestart(runtimeId: string) {
+    try {
+      await this.#call("discard", z.strictObject({ ok: z.literal(true) }), {
+        runtimeId,
+      });
+      return true;
+    } catch (cause) {
+      if (
+        cause instanceof OnBoxVmUnavailableError &&
+        (cause.status === 409 || cause.status === 404)
+      )
+        return false;
+      throw cause;
+    }
   }
 
   /** Stop a VM whose metered checkpoint cannot be funded or delivered. */
@@ -386,8 +441,8 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
   }
 
   async status() {
-    const { running, exit } = await this.state();
-    return { running, exit };
+    const { running, exit, runtimeId, healthy } = await this.state();
+    return { running, exit, runtimeId, healthy: running && healthy !== false };
   }
 
   async exitInfo() {

@@ -58,6 +58,15 @@ export type ComputerGrant = z.output<typeof computerGrantSchema>;
 
 /** State visible without knowing which application hosts the Computer. */
 export const computerStateSchema = z.union([
+  z.strictObject({
+    state: z.literal("running"),
+    runtimeId: z.string().min(1).max(128),
+  }),
+  z.strictObject({
+    state: z.literal("running"),
+    runtimeId: z.string().min(1).max(128),
+    unresponsive: z.literal(true),
+  }),
   z.strictObject({ state: z.enum(["running", "sleeping", "starting"]) }),
   z.strictObject({
     state: z.literal("sleeping"),

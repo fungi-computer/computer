@@ -9,6 +9,7 @@
 // and the seam configuration of a running computer-vmd: COMPUTER_VM_HOSTS,
 // COMPUTER_VM_SIGNING_KEY and COMPUTER_VM_DEFAULT_HOST.
 // See tooling/celld-platform/computer-vm/.
+import { signalProcessGroup } from "../../../tooling/proof-runner/process-group.mjs";
 import { execFile, spawn } from "node:child_process";
 import console from "node:console";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
@@ -266,7 +267,7 @@ function workerClosed(server) {
 
 function killProofGroup(server, signal) {
   try {
-    process.kill(-server.pid, signal);
+    signalProcessGroup(server.pid, signal);
   } catch (error) {
     if (error.code !== "ESRCH") throw error;
   }

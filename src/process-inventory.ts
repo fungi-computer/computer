@@ -62,13 +62,9 @@ function toProcess(row: ProcessRow): ComputerProcess {
 }
 
 /**
- * Bump when `computer_processes`' columns change. Pre-release data is
- * disposable (no migrations before launch): a mismatch resets the table
- * to the fresh schema instead of a strict-table write throwing on an old
- * row shape. Tracked in a dedicated row, not `PRAGMA user_version`: that
- * pragma returns SQLITE_AUTH against a real Durable Object's SQLite
- * storage (confirmed in workerd; node:sqlite does not enforce the same
- * sandbox, so a unit test against it alone would hide this).
+ * Version 5 contains live replay keys and port ownership. Only pre-launch
+ * shapes older than 5 may be reset. Track upgrades in a dedicated row because
+ * workerd rejects PRAGMA user_version with SQLITE_AUTH.
  */
 const processSchemaVersion = 5;
 
@@ -176,6 +172,8 @@ export class ComputerProcessInventory {
             "SELECT version FROM computer_schema_meta WHERE id = 0",
           )
           .toArray()[0]?.version ?? 0;
+      if (seenVersion > processSchemaVersion)
+        throw new Error("Unsupported Computer process schema");
       if (seenVersion !== processSchemaVersion) {
         storage.sql.exec("DROP TABLE IF EXISTS computer_processes");
         storage.sql.exec("DROP TABLE IF EXISTS computer_exposed_ports");
@@ -319,6 +317,14 @@ export class ComputerProcessInventory {
    * unexplained exit.
    */
   endedByIdleSleep(backend: string): void {
+    this.#endRunning(backend, "idle-sleep");
+  }
+
+  endedByRestart(backend: string): void {
+    this.#endRunning(backend, null);
+  }
+
+  #endRunning(backend: string, reason: "idle-sleep" | null): void {
     this.#storage.transactionSync(() => {
       const ids = this.#storage.sql
         .exec<{ id: string }>(
@@ -327,8 +333,9 @@ export class ComputerProcessInventory {
         )
         .toArray();
       this.#storage.sql.exec(
-        "UPDATE computer_processes SET state = 'exited', exit_code = NULL, sync = 'unknown', ended_at = ?, ended_reason = 'idle-sleep' WHERE backend = ? AND state = 'running'",
+        "UPDATE computer_processes SET state = 'exited', exit_code = NULL, sync = 'unknown', ended_at = ?, ended_reason = ? WHERE backend = ? AND state = 'running'",
         this.#now(),
+        reason,
         backend,
       );
       for (const { id } of ids) releasePortsOwnedBy(this.#storage, id);

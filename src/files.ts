@@ -108,13 +108,16 @@ async function readBytes(
   return new Uint8Array(await new Response(source).arrayBuffer());
 }
 
-/** Whether anything exists at `path`; any other stat failure reaches the caller. */
+/**
+ * Whether anything holds the name `path`, a link included even when what it
+ * points at is gone; any other stat failure reaches the caller.
+ */
 export function workspaceFileExists(
   provider: SQLiteWorkspaceProvider,
   path: string,
 ): boolean {
   try {
-    provider.statSync(path);
+    provider.lstatSync(path);
     return true;
   } catch (error) {
     if (missingSchema.safeParse(error).success) return false;

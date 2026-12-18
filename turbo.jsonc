@@ -1,0 +1,13 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  "extends": ["//"],
+  "tasks": {
+    // Its tests read the shared process-group helper from outside the package.
+    "test:unit": {
+      "inputs": [
+        "$TURBO_EXTENDS$",
+        "$TURBO_ROOT$/tooling/proof-runner/process-group.*",
+      ],
+    },
+  },
+}

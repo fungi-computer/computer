@@ -1,8 +1,9 @@
 import { z } from "zod";
 import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
+
 /** Reservation facts; infrastructure capacity is supplied by the host. */
 type FleetSlotReservation =
-  | Readonly<{ kind: "reserved"; runningComputers: number }>
+  | Readonly<{ kind: "reserved"; token: string; runningComputers: number }>
   | Readonly<{
       kind: "capacity";
       runningComputers: number;
@@ -20,10 +21,33 @@ export function createFleetSlots(
   capacity: Readonly<{ limit: number; retryAfterSeconds: number }>,
 ) {
   const { sql } = options;
-  const ensure = () =>
+  const ensure = () => {
     sql.exec(`CREATE TABLE IF NOT EXISTS hub_team_running_computers (
-      computer_id TEXT PRIMARY KEY
+      computer_id TEXT PRIMARY KEY, token TEXT NOT NULL
     ) STRICT`);
+    const columns = z
+      .array(z.looseObject({ name: z.string() }))
+      .parse(
+        sql.exec("PRAGMA table_info(hub_team_running_computers)").toArray(),
+      );
+    if (!columns.some(({ name }) => name === "token")) {
+      // Existing Computers and their Team know the same initial identity.
+      // Every subsequent reserve replaces it with a fresh, opaque token.
+      sql.exec(
+        "ALTER TABLE hub_team_running_computers ADD COLUMN token TEXT NOT NULL DEFAULT ''",
+      );
+      sql.exec("UPDATE hub_team_running_computers SET token=computer_id");
+    }
+  };
+  const held = (computerId: string) => {
+    const row = sql
+      .exec(
+        "SELECT token FROM hub_team_running_computers WHERE computer_id=?",
+        computerId,
+      )
+      .toArray()[0];
+    return row === undefined ? null : z.string().min(1).parse(row.token);
+  };
   const count = (): number => {
     const row = sql
       .exec("SELECT COUNT(*) AS count FROM hub_team_running_computers")
@@ -34,44 +58,46 @@ export function createFleetSlots(
   /** Capacity-only synchronous admission for a hosted cold start. */
   const reserve = (
     computerId: string,
+    token: string,
     limit: number = capacity.limit,
   ): FleetSlotReservation => {
     try {
       return options.transactionSync(() => {
-        const existing = sql
-          .exec(
-            "SELECT computer_id FROM hub_team_running_computers WHERE computer_id = ?",
-            computerId,
-          )
-          .toArray()[0];
+        const existing = held(computerId);
         const running = count();
-        if (existing !== undefined)
-          return { kind: "reserved", runningComputers: running };
-        if (running >= limit)
+        if (existing === null && running >= limit)
           return {
             kind: "capacity",
             runningComputers: running,
             limit,
             retryAfterSeconds: capacity.retryAfterSeconds,
           };
+        // A replay keeps its token. A new boot replaces it without taking another slot.
         sql.exec(
-          "INSERT INTO hub_team_running_computers (computer_id) VALUES (?)",
+          `INSERT INTO hub_team_running_computers (computer_id, token) VALUES (?, ?)
+           ON CONFLICT(computer_id) DO UPDATE SET token=excluded.token`,
           computerId,
+          token,
         );
-        return { kind: "reserved", runningComputers: running + 1 };
+        return {
+          kind: "reserved",
+          token,
+          runningComputers: existing === null ? running + 1 : running,
+        };
       });
     } catch (cause) {
       return { kind: "unavailable", cause };
     }
   };
   /** Releasing an absent slot is an ordinary replay from stop/sleep recovery. */
-  const release = (computerId: string): void => {
+  const release = (computerId: string, token: string): void => {
     options.transactionSync(() =>
       sql.exec(
-        "DELETE FROM hub_team_running_computers WHERE computer_id = ?",
+        "DELETE FROM hub_team_running_computers WHERE computer_id = ? AND token = ?",
         computerId,
+        token,
       ),
     );
   };
-  return { ensure, count, reserve, release };
+  return { ensure, count, reserve, release, held };
 }

@@ -14,6 +14,8 @@ import type {
   ComputerUsageInterval,
 } from "./wire.js";
 
+const maxUnresolvedReservations = 16;
+
 /**
  * Computer-local interval ledger; the host owns usage settlement.
  *
@@ -29,6 +31,12 @@ export class ComputerRuntimeUsage {
 
   ensure(): void {
     this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS hub_computer_slot_tokens (owner TEXT PRIMARY KEY, token TEXT NOT NULL) STRICT",
+    );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS hub_computer_ambiguous_slots (attempted TEXT PRIMARY KEY, previous TEXT) STRICT",
+    );
+    this.sql.exec(
       "CREATE TABLE IF NOT EXISTS hub_computer_runtime_exit (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, reason TEXT NOT NULL, code TEXT, exited_at INTEGER NOT NULL) STRICT",
     );
     this.sql.exec(
@@ -36,6 +44,139 @@ export class ComputerRuntimeUsage {
     );
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS hub_computer_runtime_activity (runtime_id TEXT PRIMARY KEY, last_activity_at INTEGER NOT NULL) STRICT",
+    );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS hub_computer_runtime_restart (runtime_id TEXT PRIMARY KEY) STRICT",
+    );
+  }
+
+  /** Bind meters retained from before slot tokens, including pending final intervals. */
+  initializeReservation(computerId: string): void {
+    this.ensure();
+    this.sql.exec(
+      "INSERT INTO hub_computer_slot_tokens (owner,token) VALUES ('current',?)",
+      computerId,
+    );
+    this.sql.exec(
+      "INSERT INTO hub_computer_slot_tokens (owner,token) SELECT 'runtime:'||runtime_id,? FROM hub_computer_runtime_usage",
+      computerId,
+    );
+  }
+
+  /** Save a cold attempt before RPC without changing any live meter. */
+  setCurrentReservation(token: string | null): void {
+    this.ensure();
+    if (token === null) {
+      this.sql.exec(
+        "DELETE FROM hub_computer_slot_tokens WHERE owner='current'",
+      );
+      return;
+    }
+    this.sql.exec(
+      "INSERT OR REPLACE INTO hub_computer_slot_tokens (owner,token) VALUES ('current',?)",
+      token,
+    );
+  }
+
+  canAttemptReservation(): boolean {
+    this.ensure();
+    const [row] = this.sql
+      .exec("SELECT COUNT(*) AS count FROM hub_computer_ambiguous_slots")
+      .toArray();
+    return z.int().nonnegative().parse(row?.count) < maxUnresolvedReservations;
+  }
+
+  /** With no prior meter, the first attempt anchors subsequent cleanup.
+   * Keep it in the ledger too so it counts toward the retry bound. */
+  recordAmbiguousReservation(previous: string | null, attempted: string): void {
+    this.setCurrentReservation(previous ?? attempted);
+    this.sql.exec(
+      "INSERT INTO hub_computer_ambiguous_slots (previous,attempted) VALUES (?,?)",
+      previous,
+      attempted,
+    );
+  }
+
+  /** A cleanup can carry either the original meter or a failed start's token.
+   * Never attach an unrelated attempt to a stale cleanup. */
+  releaseTokens(token: string): readonly string[] {
+    this.ensure();
+    const rows = z
+      .array(
+        z.strictObject({
+          previous: z.string().min(1).nullable(),
+          attempted: z.string().min(1),
+        }),
+      )
+      .parse(
+        this.sql
+          .exec(
+            `SELECT previous,attempted FROM hub_computer_ambiguous_slots
+             WHERE COALESCE(previous,attempted)=COALESCE((SELECT previous FROM hub_computer_ambiguous_slots WHERE attempted=?),?)
+             ORDER BY rowid`,
+            token,
+            token,
+          )
+          .toArray(),
+      );
+    const first = rows[0];
+    if (first === undefined) return [token];
+    const attempts = rows.map((row) => row.attempted);
+    return first.previous === null ? attempts : [first.previous, ...attempts];
+  }
+
+  /** A late acknowledgement may clear only the attempts it released. */
+  acknowledgeRelease(tokens: readonly string[]): void {
+    for (const attempted of tokens)
+      this.sql.exec(
+        "DELETE FROM hub_computer_ambiguous_slots WHERE attempted=?",
+        attempted,
+      );
+  }
+
+  clearAmbiguousReservations(): void {
+    this.sql.exec("DELETE FROM hub_computer_ambiguous_slots");
+  }
+
+  /** Only a confirmed reserve covers open backings. Closed meters keep their tokens. */
+  recordReservation(token: string): void {
+    this.setCurrentReservation(token);
+    this.clearAmbiguousReservations();
+    this.sql.exec(
+      "INSERT OR REPLACE INTO hub_computer_slot_tokens (owner,token) SELECT 'runtime:'||runtime_id,? FROM hub_computer_runtime_usage WHERE ended=0",
+      token,
+    );
+  }
+
+  /** The current boot, or the reservation held when a particular meter ended. */
+  slotToken(runtimeId?: string): string | null {
+    this.ensure();
+    const row = this.sql
+      .exec(
+        "SELECT token FROM hub_computer_slot_tokens WHERE owner=?",
+        runtimeId === undefined ? "current" : `runtime:${runtimeId}`,
+      )
+      .toArray()[0];
+    return row === undefined ? null : z.string().min(1).parse(row.token);
+  }
+
+  /** Keep the slot while billing closes, including across delivery retries. */
+  endForRestart(runtimeId: string, at: number): void {
+    this.sql.exec(
+      "INSERT OR IGNORE INTO hub_computer_runtime_restart (runtime_id) VALUES (?)",
+      runtimeId,
+    );
+    this.observe(runtimeId, { running: false, at });
+  }
+
+  endedForRestart(runtimeId: string): boolean {
+    return (
+      this.sql
+        .exec(
+          "SELECT 1 FROM hub_computer_runtime_restart WHERE runtime_id=?",
+          runtimeId,
+        )
+        .toArray().length > 0
     );
   }
 
@@ -52,6 +193,10 @@ export class ComputerRuntimeUsage {
       start.size,
       start.startedAt,
       start.startedAt,
+    );
+    this.sql.exec(
+      "INSERT OR IGNORE INTO hub_computer_slot_tokens (owner,token) SELECT 'runtime:'||?,token FROM hub_computer_slot_tokens WHERE owner='current'",
+      start.runtimeId,
     );
     this.sql.exec(
       "INSERT OR IGNORE INTO hub_computer_runtime_activity (runtime_id, last_activity_at) VALUES (?,?)",
@@ -333,11 +478,22 @@ export class ComputerRuntimeUsage {
           interval.runtimeId,
         );
     for (const interval of intervals)
-      if (interval.ended)
+      if (interval.ended) {
         this.sql.exec(
           "DELETE FROM hub_computer_runtime_activity WHERE runtime_id=? AND NOT EXISTS (SELECT 1 FROM hub_computer_runtime_usage WHERE runtime_id=?)",
           interval.runtimeId,
           interval.runtimeId,
         );
+        this.sql.exec(
+          "DELETE FROM hub_computer_slot_tokens WHERE owner='runtime:'||? AND NOT EXISTS (SELECT 1 FROM hub_computer_runtime_usage WHERE runtime_id=?)",
+          interval.runtimeId,
+          interval.runtimeId,
+        );
+        this.sql.exec(
+          "DELETE FROM hub_computer_runtime_restart WHERE runtime_id=? AND NOT EXISTS (SELECT 1 FROM hub_computer_runtime_usage WHERE runtime_id=?)",
+          interval.runtimeId,
+          interval.runtimeId,
+        );
+      }
   }
 }

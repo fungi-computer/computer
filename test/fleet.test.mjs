@@ -638,37 +638,72 @@ test("fleet slots retain idempotent reservation and report unavailable storage a
       limit: 2,
       retryAfterSeconds: 30,
     });
+    database.exec(
+      "CREATE TABLE hub_team_running_computers(computer_id TEXT PRIMARY KEY) STRICT; INSERT INTO hub_team_running_computers VALUES ('retained')",
+    );
     slots.ensure();
-    assert.deepEqual(slots.reserve("one"), {
-      kind: "reserved",
-      runningComputers: 1,
-    });
-    assert.deepEqual(slots.reserve("one"), {
-      kind: "reserved",
-      runningComputers: 1,
-    });
-    assert.deepEqual(slots.reserve("two"), {
-      kind: "reserved",
-      runningComputers: 2,
-    });
-    assert.deepEqual(slots.reserve("three"), {
+    assert.equal(slots.count(), 1);
+    slots.release("retained", "retained");
+    const first = slots.reserve("one", "original");
+    const next = slots.reserve("one", "replacement");
+    assert.equal(first.kind, "reserved");
+    assert.equal(next.kind, "reserved");
+    assert.equal(first.token, "original");
+    assert.equal(next.token, "replacement");
+    assert.deepEqual(slots.reserve("one", "replacement"), next);
+    assert.equal(next.runningComputers, 1);
+    const second = slots.reserve("two", "slot-two");
+    assert.equal(second.kind, "reserved");
+    assert.equal(second.runningComputers, 2);
+    slots.release("one", first.token);
+    slots.release("two", next.token);
+    assert.deepEqual(slots.reserve("three", "slot-three"), {
       kind: "capacity",
       runningComputers: 2,
       limit: 2,
       retryAfterSeconds: 30,
     });
-    slots.release("one");
-    slots.release("one");
-    assert.deepEqual(slots.reserve("three"), {
-      kind: "reserved",
-      runningComputers: 2,
-    });
+    slots.release("one", next.token);
+    slots.release("one", next.token);
+    const third = slots.reserve("three", "slot-three");
+    assert.equal(third.kind, "reserved");
+    assert.equal(third.runningComputers, 2);
     database.close();
-    const failed = slots.reserve("four");
+    const failed = slots.reserve("four", "slot-four");
     assert.equal(failed.kind, "unavailable");
     assert.ok(failed.cause instanceof Error);
   } finally {
     if (database.isOpen) database.close();
+  }
+});
+
+test("ambiguous slot cleanup survives reopening and cannot clear a later attempt", async () => {
+  const { ComputerRuntimeUsage } = await import("../dist/fleet/index.js");
+  const database = new DatabaseSync(":memory:");
+  try {
+    const open = () =>
+      new ComputerRuntimeUsage(fromNodeSqlite(database).sql, 60_000);
+    const usage = open();
+    usage.recordAmbiguousReservation(null, "initial");
+    usage.recordAmbiguousReservation(open().slotToken(), "retry");
+    const initial = open().releaseTokens("retry");
+    assert.deepEqual(initial, ["initial", "retry"]);
+    usage.acknowledgeRelease(initial);
+    assert.deepEqual(open().releaseTokens("initial"), ["initial"]);
+    usage.recordReservation("held");
+    usage.recordAmbiguousReservation("held", "first");
+    const releasing = open().releaseTokens("first");
+    assert.deepEqual(releasing, ["held", "first"]);
+    usage.recordAmbiguousReservation("held", "second");
+    assert.deepEqual(open().releaseTokens("held"), ["held", "first", "second"]);
+    usage.acknowledgeRelease(releasing);
+    assert.deepEqual(open().releaseTokens("held"), ["held", "second"]);
+    assert.deepEqual(open().releaseTokens("stale"), ["stale"]);
+    usage.recordReservation("replacement");
+    assert.deepEqual(open().releaseTokens("held"), ["held"]);
+    assert.deepEqual(open().releaseTokens("replacement"), ["replacement"]);
+  } finally {
+    database.close();
   }
 });
 
@@ -703,9 +738,14 @@ test("fleet lifecycle checks its grant before native execution and returns relea
       FleetGrantRefused,
     );
     assert.equal(executed, 0);
-    assert.equal(await fleet.run(grant, backing, run), "native result");
+    fleet.usage.recordReservation("first");
+    const result = fleet.run(grant, backing, run);
+    fleet.usage.recordReservation("second");
+    assert.equal(await result, "native result");
     assert.equal(executed, 1);
-    assert.deepEqual(fleet.takeFacts(), [{ kind: "reservation.release" }]);
+    assert.deepEqual(fleet.takeFacts(), [
+      { kind: "reservation.release", token: "first" },
+    ]);
     assert.deepEqual(fleet.takeFacts(), []);
   } finally {
     database.close();

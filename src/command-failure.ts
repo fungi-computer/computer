@@ -69,6 +69,21 @@ export function describeCommandFailure(
     hosted: boolean;
   }>,
 ): CommandFailure {
+  if (
+    input.cause instanceof Error &&
+    input.cause.name === "ComputerUnresponsiveError"
+  )
+    return {
+      kind: "not_started",
+      output: {
+        status: "failed",
+        exitCode: -1,
+        stdout: "",
+        truncated: false,
+        stderr:
+          "The command did not start because the Computer stopped responding. Try again or ask its owner to restart it. A restart loses unsaved files.",
+      },
+    };
   if (input.hosted && input.stage === "dispatched") {
     if (isTransportError(input.cause)) {
       // Our own transport type carries no carriage content; only its typed

@@ -56,11 +56,23 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
     );
   }
 
-  restart(env: Record<string, string>, enableInternet: boolean) {
+  markHealthy(runtimeId: string) {
+    return this.#host.markHealthy(runtimeId);
+  }
+
+  restart(
+    env: Record<string, string>,
+    enableInternet: boolean,
+    runtimeId: string,
+  ) {
     const reconnect = this.reconnectOnly?.("restart");
     if (reconnect !== undefined) return reconnect;
     return this.#report(
-      this.#host.restart({ ...this.#environment(), ...env }, enableInternet),
+      this.#host.restart(
+        { ...this.#environment(), ...env },
+        enableInternet,
+        runtimeId,
+      ),
     );
   }
 

@@ -1,5 +1,6 @@
 import { rememberRuntimeId, TerminalSync } from "./terminal-sync.js";
 import {
+  FleetGrantRefused,
   trackComputerResponse,
   reconnectForSave,
   type RuntimeSaveLease,
@@ -102,7 +103,9 @@ import {
   moveInputSchema,
   moveOutputSchema,
   ComputerFileMoveError,
+  ComputerFileExistsError,
   ComputerFileRemoveError,
+  ComputerFileWriteError,
   removeInputSchema,
   removeOutputSchema,
   readInputSchema,
@@ -112,9 +115,11 @@ import {
   type ComputerExecInput,
   type ComputerFileReadInput,
   type ComputerFileByteReadInput,
+  type ComputerFileWriteBytesInput,
   type ComputerFileReplacement,
   type ComputerFileReplacementResult,
   type ComputerValue,
+  writeBytesInputSchema,
   writeInputSchema,
   writeOutputSchema,
   processIdInputSchema,
@@ -186,6 +191,8 @@ import {
   type OnBoxVmPlacement,
   type OnBoxVmSshCertificate,
 } from "./on-box-vm.js";
+import { checkComputerGrant } from "./fleet/admission.js";
+import type { ComputerGrant } from "./fleet/wire.js";
 import { computerKeepAwake } from "./fleet/keep-awake.js";
 import {
   attachedBackendId,
@@ -264,7 +271,7 @@ export type ComputerRpc = ComputerFilesRpc &
       input: ComputerFileReadInput,
     ) => Promise<ReadableStream<Uint8Array>>;
     writeFile: (
-      input: ComputerFileReadInput,
+      input: ComputerFileWriteBytesInput,
       content: ReadableStream<Uint8Array>,
     ) => Promise<void>;
     exposePort: (input: {
@@ -302,12 +309,67 @@ async function list(workspace: Workspace, input: ComputerValue) {
 
 async function mkdir(workspace: Workspace, input: ComputerValue) {
   const { path, recursive } = mkdirInputSchema.parse(input);
-  await workspace.fs.mkdir(path, { recursive });
+  try {
+    await workspace.fs.mkdir(path, { recursive });
+  } catch (cause) {
+    throw refusedWrite(path, cause) ?? cause;
+  }
   return mkdirOutputSchema.parse({ path });
 }
 
 const isMissing = z.lazy(() => z.object({ code: z.literal("ENOENT") }));
 const isInvalid = z.lazy(() => z.object({ code: z.literal("EINVAL") }));
+const isReadOnly = z.lazy(() => z.object({ code: z.literal("EROFS") }));
+/** A folder, or a file where the path needs a folder, holds the name. */
+const isOccupied = z.lazy(() =>
+  z.object({ code: z.enum(["EEXIST", "EISDIR", "ENOTDIR"]) }),
+);
+// SQLite gives a full Durable Object no code, only this result name.
+const isStorageFull = z.lazy(() =>
+  z.object({ message: z.string().includes("SQLITE_FULL") }),
+);
+
+/** The named refusal for a write the file store refused, or undefined for any other failure. */
+function refusedWrite(
+  path: string,
+  cause: unknown,
+): ComputerFileWriteError | ComputerFileExistsError | undefined {
+  if (isReadOnly.safeParse(cause).success)
+    return new ComputerFileWriteError("read_only", { cause });
+  if (isStorageFull.safeParse(cause).success)
+    return new ComputerFileWriteError("storage_full", { cause });
+  if (isOccupied.safeParse(cause).success)
+    return new ComputerFileExistsError(path);
+  return undefined;
+}
+
+/** An attached machine's label for a person; a hosted runtime has none. */
+function labelled(backend: AttachedBackend): Readonly<{ machine?: string }> {
+  return backend.kind === "local" ? { machine: backend.hostLabel } : {};
+}
+
+/**
+ * Whether `path` names the Workspace folder Agents work in, or a folder
+ * that holds it: what Files never moves or deletes. The check is by inode,
+ * so another spelling of the same folder (through a link above it) is
+ * caught too.
+ */
+function holdsWorkspaceFolder(
+  provider: SQLiteWorkspaceProvider,
+  path: string,
+  stat: { isDirectory(): boolean; ino: number },
+): boolean {
+  if (!stat.isDirectory()) return false;
+  if (path === "/" || `${workspaceRoot}/`.startsWith(`${path}/`)) return true;
+  for (const folder of ["/", workspaceRoot]) {
+    try {
+      if (provider.lstatSync(folder).ino === stat.ino) return true;
+    } catch (cause) {
+      if (!isMissing.safeParse(cause).success) throw cause;
+    }
+  }
+  return false;
+}
 
 /**
  * Rename through the Workspace provider's native `rename`, which moves the
@@ -330,9 +392,14 @@ function move(workspace: Workspace, input: ComputerValue) {
   const source = lstat(from);
   if (source === null)
     throw new ComputerFileMoveError("missing", `no such path: ${from}`);
+  if (holdsWorkspaceFolder(provider, from, source))
+    throw new ComputerFileMoveError(
+      "workspace_folder",
+      `the Workspace folder is not moved: ${from}`,
+    );
   if (source.isDirectory() && (to === from || to.startsWith(`${from}/`)))
     throw new ComputerFileMoveError(
-      "invalid",
+      "into_itself",
       `a directory cannot move into itself: ${from}`,
     );
   if (lstat(to) !== null)
@@ -352,7 +419,7 @@ function move(workspace: Workspace, input: ComputerValue) {
       );
     if (isInvalid.safeParse(cause).success)
       throw new ComputerFileMoveError(
-        "invalid",
+        "into_itself",
         `cannot move ${from} to ${to}`,
       );
     throw cause;
@@ -361,11 +428,14 @@ function move(workspace: Workspace, input: ComputerValue) {
 }
 
 /**
- * Delete one file through the Workspace provider's `unlink`. A directory and
- * a missing path are refused; call inside one storage transaction.
+ * Delete one file, or with `recursive` one directory and everything in it,
+ * through the Workspace's own `rm`: one revision, parent first on the sync
+ * wire, a link removed itself and never followed, and a read-only mount
+ * anywhere inside refused before anything goes. The checks and the `rm`
+ * run without a turn between them.
  */
-function remove(workspace: Workspace, input: ComputerValue) {
-  const { path } = removeInputSchema.parse(input);
+async function remove(workspace: Workspace, input: ComputerValue) {
+  const { path, recursive } = removeInputSchema.parse(input);
   const provider = new SQLiteWorkspaceProvider(workspace.fs.db);
   let stat;
   try {
@@ -375,18 +445,33 @@ function remove(workspace: Workspace, input: ComputerValue) {
       throw new ComputerFileRemoveError("missing", `no such file: ${path}`);
     throw cause;
   }
-  if (stat.isDirectory())
+  if (holdsWorkspaceFolder(provider, path, stat))
+    throw new ComputerFileRemoveError(
+      "workspace_folder",
+      `the Workspace folder is not deleted: ${path}`,
+    );
+  if (stat.isDirectory() && !recursive)
     throw new ComputerFileRemoveError(
       "invalid",
-      `a directory is not deleted: ${path}`,
+      `a directory is not deleted without recursive: ${path}`,
     );
-  provider.unlinkSync(path);
+  try {
+    await workspace.fs.rm(path, { recursive: stat.isDirectory() });
+  } catch (cause) {
+    if (isReadOnly.safeParse(cause).success)
+      throw new ComputerFileRemoveError("read_only", `read-only: ${path}`);
+    throw cause;
+  }
   return removeOutputSchema.parse({ path });
 }
 
 async function write(workspace: Workspace, input: ComputerValue) {
   const { path, content } = writeInputSchema.parse(input);
-  await workspace.fs.writeFile(path, content);
+  try {
+    await workspace.fs.writeFile(path, content);
+  } catch (cause) {
+    throw refusedWrite(path, cause) ?? cause;
+  }
   return writeOutputSchema.parse({
     path,
     bytes: utf8.encode(content).byteLength,
@@ -786,10 +871,9 @@ class ContainerComputer extends ContainerComputerBase {
   ): Promise<{ running: boolean; runtimeId: string | null }> {
     if (backing.kind === "on-box-vm")
       return await this.onBoxVmHost(backing.hostId).state();
-    return {
-      running: this.state.container?.running === true,
-      runtimeId: this.#runtimeIds.get(attachedBackendId(backing)) ?? null,
-    };
+    if (!this.state.container?.running)
+      return { running: false, runtimeId: null };
+    return this.getWorkspaceContainer().status();
   }
 
   /** Execute inside the host's durable job; never enqueue another job here. */
@@ -879,27 +963,30 @@ class ContainerComputer extends ContainerComputerBase {
   }
 
   #containerBackend(backing: HostedBacking): SystemTrustContainerBackend {
-    return new SystemTrustContainerBackend({
-      id: attachedBackendId(backing),
-      container: () => ({
-        getWorkspaceContainer: () => this.hostedContainerHost(backing),
-      }),
-      workspace: {
-        binding: computerBinding,
-        id: this.state.id.toString(),
+    return new SystemTrustContainerBackend(
+      {
+        id: attachedBackendId(backing),
+        container: () => ({
+          getWorkspaceContainer: () => this.hostedContainerHost(backing),
+        }),
+        workspace: {
+          binding: computerBinding,
+          id: this.state.id.toString(),
+        },
+        egress: this.bindings.COMPUTER_EGRESS
+          ? {
+              mode: "http-gateway",
+              gateway: this.bindings.COMPUTER_EGRESS({
+                props: { computerObjectId: this.state.id.toString() },
+              }),
+            }
+          : { mode: "none" },
+        // The library heartbeat competes with a busy container command and
+        // previously closed healthy long-running executions.
+        heartbeatIntervalMs: 0,
       },
-      egress: this.bindings.COMPUTER_EGRESS
-        ? {
-            mode: "http-gateway",
-            gateway: this.bindings.COMPUTER_EGRESS({
-              props: { computerObjectId: this.state.id.toString() },
-            }),
-          }
-        : { mode: "none" },
-      // The library heartbeat competes with a busy container command and
-      // previously closed healthy long-running executions.
-      heartbeatIntervalMs: 0,
-    });
+      this.state.storage,
+    );
   }
 
   /** A consuming host supplies its admitted shell loopback context. */
@@ -1127,6 +1214,87 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   /** The fleet slept this backend after it sat idle; its running commands ended with it. */
   protected endedByIdleSleep(backendId: string): void {
     this.#processes.endedByIdleSleep(backendId);
+  }
+
+  /** Read the durable identity even before this object has connected to the guest. */
+  protected async hostedRuntimeState() {
+    const route = this.hostedRoute();
+    if (!route) return {};
+    const host =
+      route.backing.kind === "platform-container"
+        ? this.getWorkspaceContainer()
+        : this.onBoxVmHost(route.backing.hostId);
+    const current = await host.status();
+    if (!current.running || !current.runtimeId) return {};
+    return this.storedRuntimeState(current.runtimeId, route.id);
+  }
+
+  /** A metered host already has the generation. Never probe it for a state read. */
+  protected async storedRuntimeState(
+    runtimeId: string,
+    backendId = this.hostedRoute()?.id,
+  ) {
+    if (!backendId) return { runtimeId };
+    return (await this.unresponsiveRuntime(backendId)) === runtimeId
+      ? { runtimeId, unresponsive: true as const }
+      : { runtimeId };
+  }
+
+  private unresponsiveRuntime(backendId: string) {
+    return this.state.storage.get<string>("computer:unresponsive:" + backendId);
+  }
+
+  /** Only the admitted owner may discard the exact generation they confirmed. */
+  protected async discardHostedRuntime(
+    authority: ComputerGrant,
+    runtimeId: string,
+  ) {
+    const computerId = this.computerName();
+    if (computerId === undefined) throw new FleetGrantRefused();
+    const now = Date.now();
+    for (const action of ["stop", "start"] as const) {
+      if (
+        checkComputerGrant(authority, { computerId, action, now }).kind !==
+        "admitted"
+      )
+        throw new FleetGrantRefused();
+    }
+    const route = this.hostedRoute();
+    if (
+      !route ||
+      !runtimeId ||
+      (await this.unresponsiveRuntime(route.id)) !== runtimeId
+    )
+      return false;
+    const host =
+      route.backing.kind === "platform-container"
+        ? this.getWorkspaceContainer()
+        : this.onBoxVmHost(route.backing.hostId);
+    if (!(await host.discardForRestart(runtimeId))) return false;
+    this.#processes.endedByRestart(route.id);
+    await this.workspace().close();
+    return true;
+  }
+
+  /** Preserve a refused probe through a failed save as well as a failed Start. */
+  protected unresponsiveComputer(cause: unknown) {
+    const error =
+      cause instanceof Error && cause.name === "ComputerSaveFailedError"
+        ? cause.cause
+        : cause;
+    const failure = z
+      .object({
+        code: z.literal("computer_unresponsive"),
+        runtimeId: z.string().min(1).max(128),
+        message: z.string(),
+      })
+      .safeParse(error);
+    if (!failure.success) throw cause;
+    return {
+      error: failure.data.code,
+      runtimeId: failure.data.runtimeId,
+      message: failure.data.message,
+    };
   }
 
   /** A command still running on this backend keeps the Computer from idling out. */
@@ -1752,6 +1920,41 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   }
 
   /**
+   * Pull every attached guest into the Workspace, so what a machine or a
+   * running runtime holds is seen before a write that must not replace it.
+   * A runtime that is not running holds nothing newer and is skipped. Every
+   * guest is tried; the answer is the first one whose state could not be read
+   * (an attached machine that is offline, or a pull that fails), with its
+   * label when it has one, or null when every guest was read.
+   */
+  async #pullAttached(
+    operation: string,
+  ): Promise<Readonly<{ machine?: string }> | null> {
+    const workspace = await this.readyWorkspace();
+    let unread: Readonly<{ machine?: string }> | null = null;
+    for (const backend of this.attachedBackends()) {
+      const id = attachedBackendId(backend);
+      try {
+        if (backend.kind === "local") {
+          if (!this.localConnections.online(id)) {
+            unread ??= labelled(backend);
+            continue;
+          }
+        } else if (!(await this.containerRunning(backend))) continue;
+        await workspace.pull(id);
+      } catch (cause) {
+        if (cause instanceof ComputerContainersPausedError) continue;
+        console.error(
+          `Computer Workspace pull before a ${operation} failed`,
+          cause,
+        );
+        unread ??= labelled(backend);
+      }
+    }
+    return unread;
+  }
+
+  /**
    * Copy one Workspace file to a path nothing occupies, keeping the original,
    * and say what it found. It runs in the file queue and first pulls every
    * attached guest, so a guest that is ahead of the Workspace is seen before
@@ -1765,19 +1968,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   ): Promise<"copied" | "absent" | "conflict" | "unknown"> {
     return await this.#withBinaryFile(async () => {
       const workspace = await this.readyWorkspace();
-      for (const backend of this.attachedBackends()) {
-        const id = attachedBackendId(backend);
-        try {
-          if (backend.kind === "local") {
-            if (!this.localConnections.online(id)) return "unknown";
-          } else if (!(await this.containerRunning(backend))) continue;
-          await workspace.pull(id);
-        } catch (cause) {
-          if (cause instanceof ComputerContainersPausedError) continue;
-          console.error(`Computer Workspace pull before a copy failed`, cause);
-          return "unknown";
-        }
-      }
+      if ((await this.#pullAttached("copy")) !== null) return "unknown";
       const provider = new SQLiteWorkspaceProvider(workspace.fs.db);
       const outcome = this.state.storage.transactionSync(() => {
         if (!workspaceFileExists(provider, from)) return "absent" as const;
@@ -1916,24 +2107,40 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
 
   /** Completion means the maintained Workspace writer consumed and committed the stream. */
   async writeFile(
-    input: ComputerFileReadInput,
+    input: ComputerFileWriteBytesInput,
     content: ReadableStream<Uint8Array>,
   ): Promise<void> {
     await this.writeFileAfterAcceptance(input, content, () => undefined);
   }
 
-  /** Resource hosts may accept authority after the file queue and Workspace are ready. */
+  /**
+   * Resource hosts may accept authority after the file queue and Workspace are
+   * ready. An `exclusive` write reads its body, then pulls every attached
+   * guest and refuses as `unsynced` when one cannot be read; the Workspace
+   * checks the path again in the transaction that commits the file.
+   */
   protected async writeFileAfterAcceptance(
-    input: ComputerFileReadInput,
+    input: ComputerFileWriteBytesInput,
     content: ReadableStream<Uint8Array>,
     accept: () => void,
   ): Promise<void> {
-    const { path } = readInputSchema.parse(input);
+    const { path, exclusive = false } = writeBytesInputSchema.parse(input);
     await this.prepareFiles();
     await this.#withBinaryFile(async () => {
       const workspace = await this.readyWorkspace();
       accept();
-      await workspace.fs.writeFile(path, content);
+      // A create reads its (host-bounded) body before it looks: an attached
+      // machine could otherwise write the name while the body streams.
+      const body = exclusive
+        ? new Uint8Array(await new Response(content).arrayBuffer())
+        : content;
+      const unread = exclusive ? await this.#pullAttached("create") : null;
+      if (unread !== null) throw new ComputerFileWriteError("unsynced", unread);
+      try {
+        await workspace.fs.writeFile(path, body, { exclusive });
+      } catch (cause) {
+        throw refusedWrite(path, cause) ?? cause;
+      }
     });
     await this.#syncRunningHosted("push");
   }
@@ -2065,7 +2272,9 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         return result;
       }
       case "move": {
-        await this.#syncRunningHosted("pull");
+        // Best effort, like remove: a destination an attached machine
+        // holds is seen as taken; one that is away is not waited for.
+        await this.#pullAttached("move");
         const result = this.state.storage.transactionSync(() =>
           move(workspace, input),
         );
@@ -2073,10 +2282,10 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         return result;
       }
       case "remove": {
-        await this.#syncRunningHosted("pull");
-        const result = this.state.storage.transactionSync(() =>
-          remove(workspace, input),
-        );
+        // Best effort: a person deletes what they see, and a machine that
+        // is away learns of the delete when it is back.
+        await this.#pullAttached("remove");
+        const result = await remove(workspace, input);
         await this.#syncRunningHosted("push");
         return result;
       }
@@ -2882,9 +3091,12 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     const replacement = replaceInputSchema.parse(input);
     await this.prepareFiles();
     const workspace = await this.readyWorkspace();
-    await this.#syncRunningHosted("pull");
+    // The comparison below must see what every attached guest holds, or a
+    // save would replace a change made there.
+    const unread = await this.#pullAttached("save");
+    if (unread !== null) throw new ComputerFileWriteError("unsynced", unread);
     const provider = new SQLiteWorkspaceProvider(workspace.fs.db);
-    const result = writeOutputSchema.parse(
+    const commit = () =>
       this.state.storage.transactionSync(() => {
         accept();
         if (replacement.expectedContent === null) {
@@ -2904,8 +3116,13 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
           path: replacement.path,
           bytes: utf8.encode(replacement.content).byteLength,
         };
-      }),
-    );
+      });
+    let result: ComputerFileReplacementResult;
+    try {
+      result = writeOutputSchema.parse(commit());
+    } catch (cause) {
+      throw refusedWrite(replacement.path, cause) ?? cause;
+    }
     await this.#syncRunningHosted("push");
     return result;
   }

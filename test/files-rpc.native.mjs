@@ -94,6 +94,86 @@ try {
   assert.ok(removed.relative.refused);
   assert.deepEqual(removed.afterDirectory.includes("/gone/b.png"), true);
   console.log("PASS files.remove refuses a path outside the workspace root");
+  assert.deepEqual(removed.recursive, { ok: { path: "/gone/Folder" } });
+  assert.deepEqual(removed.link, { ok: { path: "/gone/top-link" } });
+  assert.deepEqual(removed.afterRecursive, ["/gone/b.png"]);
+  assert.equal(removed.target, "target");
+  console.log(
+    "PASS recursive files.remove deletes nested folders and keeps what links point at",
+  );
+  assert.ok(removed.rootRefused.refused);
+  assert.ok(removed.rootByDots.refused);
+  assert.deepEqual(removed.afterRoot, ["/gone/b.png"]);
+  console.log("PASS recursive files.remove refuses the root");
+  assert.match(removed.workspaceRefused.refused, /Workspace folder/);
+  assert.match(removed.workspaceByLink.refused, /Workspace folder/);
+  assert.match(removed.workspaceMove.refused, /Workspace folder/);
+  assert.equal(removed.workspaceKept, "keep");
+  console.log(
+    "PASS files.remove and files.move refuse /workspace, also through a link above it",
+  );
+  assert.equal(
+    removed.folderRevisions.length,
+    1,
+    `a folder delete is one revision, found ${JSON.stringify(removed.folderRevisions)}`,
+  );
+  console.log(
+    "PASS a recursive files.remove is one revision, so sync deletes the folder before anything in it",
+  );
+  const mounted = await (
+    await globalThis.fetch(`${worker.baseUrl}/remove-mounted`)
+  ).json();
+  assert.equal(mounted.staged, "restarted");
+  assert.equal(mounted.refusals.length, 3);
+  for (const refusal of mounted.refusals) assert.match(refusal, /read-only/);
+  assert.deepEqual(mounted.tree, [
+    "/work/a",
+    "/work/a/one.txt",
+    "/work/z-mount",
+    "/work/z-mount/two.txt",
+  ]);
+  console.log(
+    "PASS recursive files.remove refuses a read-only mount and puts back what it deleted first",
+  );
+  const refusals = await (
+    await globalThis.fetch(`${worker.baseUrl}/write-refusals`)
+  ).json();
+  assert.equal(refusals.staged, "restarted");
+  const refused = (error, reason) => ({
+    reply: { status: 400, body: { error, reason } },
+    name: "ComputerFileWriteError",
+    missing: false,
+  });
+  const readOnly = refused("read_only", "that folder is read-only");
+  assert.deepEqual(refusals.readOnly, [readOnly, readOnly, readOnly]);
+  assert.deepEqual(refusals.readOnlyFolder, readOnly);
+  const full = refused("storage_full", "the Computer's storage is full");
+  assert.deepEqual(refusals.full, [full, full, full]);
+  for (const missing of refusals.missing) {
+    assert.equal(missing.missing, true);
+    assert.equal(missing.reply, null);
+  }
+  assert.equal(refusals.folder.name, "ComputerFileExistsError");
+  assert.deepEqual(refusals.kept, ["one", "one"]);
+  console.log(
+    "PASS every way to save names a read-only folder, full storage, a missing folder and a taken name across Workers RPC, and changes nothing",
+  );
+  const exclusive = await (
+    await globalThis.fetch(`${worker.baseUrl}/exclusive`)
+  ).json();
+  assert.equal(exclusive.first, "created");
+  assert.match(exclusive.second, /already exists/);
+  assert.match(exclusive.folder, /already exists/);
+  assert.equal(exclusive.kept, "first");
+  assert.equal(exclusive.raced.filter((it) => it === "created").length, 1);
+  assert.equal(exclusive.ordinary, "replaced");
+  assert.match(exclusive.guest, /already exists/);
+  assert.equal(exclusive.guestKept, "from the guest");
+  assert.match(exclusive.unreadable, /attached to this Computer is offline/);
+  assert.equal(exclusive.unreadableWrote, false);
+  console.log(
+    "PASS an exclusive writeFile creates once and never replaces what is there, in the Workspace or a running container",
+  );
 } finally {
   if (worker) await workers.stop(worker);
   await workers.dispose();

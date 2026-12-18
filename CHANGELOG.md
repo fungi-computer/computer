@@ -1,5 +1,55 @@
 # @fungi.computer/computer
 
+## 0.25.0
+
+### Minor Changes
+
+- Changes since 0.24.48:
+
+  - fix(repository): mark stranger required for braid, computer and veil
+  - feat(repository): prove the seven remaining public packages with the
+    stranger pack check
+  - fix(computer): bound and recover unresolved slot attempts
+  - fix(repository): hash the process group helper for six test tasks and brace
+    helper test arrows
+  - fix(computer): release both possible slot tokens after a lost reply
+  - fix(computer): retain open meter tokens until slot confirmation
+  - fix(computer): persist slot identity before calling the Team
+  - fix(repository): close the group-kill rule's bypasses and pin its owners by
+    exact path
+  - fix(computer): fence Team slot releases by reservation
+  - fix(repository): let the owned session signal and the Computer test kill by
+    integer pid
+  - fix(computer): retain the team slot and require a stalled runtime for
+    restart
+  - fix(packages): list the packed files that drifted from the stranger
+    inventories
+  - fix(hub): let owners restart unresponsive computers
+  - fix(computer): verify refused health updates and keep the process schema
+    stable
+  - fix(computer): preserve running guests and process history across upgrades
+  - fix(computer): delete, sync and save without losing linked or newer files
+  - fix(computer): name why a save was refused
+  - fix(computer): retry cold launches and preserve restart identity
+  - fix(repository): signal process groups in packages and apps only through
+    guarded helpers
+  - fix(computer): delete folders whole and create files without replacing
+  - fix(oyster): serve git changes through shared computer owner
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.45.2
+  - @fungi.computer/computer-contract@0.6.49
+  - @fungi.computer/cordyceps@0.5.1
+  - @fungi.computer/knapsack@0.4.69
+  - @fungi.computer/seam@0.2.19
+  - @fungi.computer/watchdog@0.2.5
+
 ## 0.24.48
 
 ### Patch Changes
