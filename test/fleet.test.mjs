@@ -807,6 +807,8 @@ test("a recycling restart stays pending across stop readback until its late boot
       storage: {
         ...fromNodeSqlite(database),
         getAlarm: async () => null,
+        deleteAlarm: async () => undefined,
+        transaction: async (body) => body(),
         setAlarm: async () => undefined,
       },
       alarm: { waitUntil: (work) => watches.push(work) },
@@ -993,6 +995,8 @@ function idleFleet(
     storage: {
       ...fromNodeSqlite(database),
       getAlarm: async () => null,
+      deleteAlarm: async () => undefined,
+      transaction: async (body) => body(),
       setAlarm: async () => undefined,
     },
     alarm: { waitUntil: () => undefined },

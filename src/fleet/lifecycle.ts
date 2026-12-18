@@ -1,5 +1,9 @@
 import type { OnBoxVmExitEvent } from "../on-box-vm.js";
 import * as Data from "effect/Data";
+import {
+  DurableWakes,
+  type DurableWakeStorage,
+} from "@fungi.computer/watchdog/cloudflare";
 import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import type {
   ComputerDO as NativeComputerDO,
@@ -57,8 +61,7 @@ export type FleetLifecycleFact =
     }>;
 /** Native runtime and storage capabilities, without host policy or settlement. */
 export type FleetLifecyclePorts = Readonly<{
-  storage: WatchdogSqliteOwner &
-    Pick<DurableObjectStorage, "getAlarm" | "setAlarm">;
+  storage: WatchdogSqliteOwner & DurableWakeStorage;
   alarm: Pick<DurableObjectState, "waitUntil">;
   computerId: string | undefined;
   runtimeWatchMs: string | undefined;
@@ -304,6 +307,7 @@ export function trackComputerResponse(
 export class FleetLifecycle {
   readonly usage: ComputerRuntimeUsage;
   readonly #watchMs: number;
+  readonly #wakes: DurableWakes;
   #hostedOperations = 0;
   /** Terminal sockets open right now: a person is attached, however quiet. */
   #openSockets = 0;
@@ -318,6 +322,7 @@ export class FleetLifecycle {
   #facts: FleetLifecycleFact[] = [];
 
   constructor(private readonly ports: FleetLifecyclePorts) {
+    this.#wakes = new DurableWakes({ storage: ports.storage, sources: [] });
     this.#watchMs = runtimeWatchSchema.parse(ports.runtimeWatchMs ?? 60_000);
     this.usage = new ComputerRuntimeUsage(ports.storage.sql, this.#watchMs);
   }
@@ -550,9 +555,9 @@ export class FleetLifecycle {
     );
   }
 
+  /** Fleet selects watch deadlines; Watchdog alone arbitrates the native alarm. */
   async armRuntimeWatch(due: number): Promise<void> {
-    const alarm = await this.ports.storage.getAlarm();
-    if (alarm === null || alarm > due) await this.ports.storage.setAlarm(due);
+    await this.#wakes.poke(due);
   }
 
   /**
