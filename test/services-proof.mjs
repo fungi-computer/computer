@@ -60,14 +60,11 @@ try {
   assert.deepEqual(result, { restartedWithin: "2s" });
   log(JSON.stringify({ proof: "computer-services", ok: true, ...result }));
 } finally {
-  for (const args of [
-    ["rm", "-f", container],
-    ["rmi", "-f", image],
-  ])
-    try {
-      await run("docker", args);
-    } catch (error) {
-      console.error(error);
-    }
+  await run("docker", ["rm", "-f", container]).catch((error) =>
+    console.error(error),
+  );
+  await run("docker", ["rmi", "-f", image]).catch((error) =>
+    console.error(error),
+  );
   await rm(scratch, { recursive: true, force: true });
 }

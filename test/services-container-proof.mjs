@@ -1,3 +1,4 @@
+import { signalCommand } from "../../../tooling/proof-runner/process-group.mjs";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { execFile } from "node:child_process";
@@ -101,7 +102,7 @@ export async function proveServices(
 
   // kill -9: it is up again within two seconds, with a new pid.
   const pid = first.split(" ")[0];
-  await exec(`kill -9 ${pid}`);
+  await exec(signalCommand(Number(pid), "KILL"));
   const second = await answers(first, 2_000);
   assert.notEqual(second.split(" ")[0], pid);
 
@@ -337,18 +338,20 @@ export async function proveServices(
   // Well past the 64 KiB a pipe holds with nobody reading it.
   for (let end = Date.now() + 10_000; (await printed()) < 300;)
     assert.ok(Date.now() < end, "the re-added service's output stalled");
-  await exec(`kill $(pgrep -xf "sleep 4321")`);
+  const sleepers = (await exec('pgrep -xf "sleep 4321"')).trim().split("\n");
+  for (const sleeper of sleepers)
+    await exec(signalCommand(Number(sleeper), "TERM"));
   await apply([]);
 
   // A service whose supervisor never appears is reported, not called applied.
   const scanner = (await exec("pgrep -x s6-svscan")).trim();
   assert.match(scanner, /^[1-9]\d*$/u);
-  await exec(`kill -STOP ${scanner}`);
+  await exec(signalCommand(Number(scanner), "STOP"));
   const unsupervised = await apply([beside("late")]).then(
     () => assert.fail("a service that never started was not reported"),
     (error) => error,
   );
-  await exec(`kill -CONT ${scanner}`);
+  await exec(signalCommand(Number(scanner), "CONT"));
   assert.deepEqual(JSON.parse(unsupervised.stdout).applied, []);
   assert.deepEqual(JSON.parse(unsupervised.stderr.trim().split("\n").at(-1)), {
     failed: [
@@ -368,7 +371,7 @@ export async function proveServices(
   await serves("one", "before the freeze");
   const supervisor = (await exec(`pgrep -xf "s6-supervise web"`)).trim();
   assert.match(supervisor, /^[1-9]\d+$/u);
-  await exec(`kill -STOP ${supervisor}`);
+  await exec(signalCommand(Number(supervisor), "STOP"));
   const refusing = apply([
     { ...beside("other"), command: "sleep 601" },
     beside("fresh"),
@@ -399,7 +402,7 @@ export async function proveServices(
   await up("fresh");
   await exec(`pgrep -xf "sleep 601"`);
   // Once it can be stopped, the next apply finishes the removal.
-  await exec(`kill -CONT ${supervisor}`);
+  await exec(signalCommand(Number(supervisor), "CONT"));
   await apply([]);
   await silent(5_000);
   assert.deepEqual(await states(), {});

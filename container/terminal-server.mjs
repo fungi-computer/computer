@@ -8,6 +8,7 @@
 // `/ssh` is a second door on the same port: each WebSocket carries one raw SSH
 // stream (binary frames only) to a fixed `sshd -i`, run as this process's
 // unprivileged user. It listens on nothing and counts as a session.
+import { signalProcess, signalProcessGroup } from "./process-signals.mjs";
 import { spawn } from "node:child_process";
 import { Buffer } from "node:buffer";
 import console from "node:console";
@@ -105,9 +106,9 @@ function marked(id) {
   return found;
 }
 
-function signal(pid, name) {
+function signal(send, pid, name) {
   try {
-    process.kill(pid, name);
+    send(pid, name);
   } catch (cause) {
     // A process that is already gone is what cleanup wants.
     if (cause.code !== "ESRCH")
@@ -128,12 +129,12 @@ function killSshd(child, id) {
   const exited = () => child.exitCode !== null || child.signalCode !== null;
   const doomed = new Set(exited() ? [] : [pid, ...descendants(pid)]);
   for (const target of marked(id)) doomed.add(target);
-  signal(-pid, "SIGTERM");
-  for (const target of doomed) signal(target, "SIGTERM");
+  signal(signalProcessGroup, pid, "SIGTERM");
+  for (const target of doomed) signal(signalProcess, target, "SIGTERM");
   setTimeout(() => {
-    if (!exited()) signal(-pid, "SIGKILL");
+    if (!exited()) signal(signalProcessGroup, pid, "SIGKILL");
     for (const target of new Set([...doomed, ...marked(id)]))
-      if (target !== pid || !exited()) signal(target, "SIGKILL");
+      if (target !== pid || !exited()) signal(signalProcess, target, "SIGKILL");
   }, sshKillGraceMs).unref();
 }
 

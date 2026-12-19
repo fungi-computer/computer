@@ -10,6 +10,7 @@
     "package/container/package.json",
     "package/container/pnpm-lock.yaml",
     "package/container/pnpm-workspace.yaml",
+    "package/container/process-signals.mjs",
     "package/container/resource-bounds.d.mts",
     "package/container/resource-bounds.mjs",
     "package/container/runtime-privileges.cc",

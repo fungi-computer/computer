@@ -1,6 +1,6 @@
 {
   "name": "@fungi.computer/computer",
-  "version": "0.25.5",
+  "version": "0.25.6",
   "author": "Levi <levi@technomancy.dev>",
   "description": "Cloudflare Computer host for one durable Fungi Computer",
   "type": "module",
@@ -76,11 +76,11 @@
     "assemble:image": "node scripts/assemble-image.mjs"
   },
   "dependencies": {
-    "@fungi.computer/agar": "0.45.6",
+    "@fungi.computer/agar": "0.45.7",
     "@fungi.computer/cairn": "0.1.1",
     "@fungi.computer/capnweb": "0.12.0-fungi.1",
     "@fungi.computer/cloudflare-computer": "0.2.1-fungi.7",
-    "@fungi.computer/cordyceps": "0.5.1",
+    "@fungi.computer/cordyceps": "0.5.2",
     "@fungi.computer/knapsack": "0.4.72",
     "@fungi.computer/seam": "0.2.21",
     "@fungi.computer/watchdog": "0.2.7",

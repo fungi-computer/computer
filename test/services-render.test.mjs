@@ -1,3 +1,7 @@
+import {
+  mockSignalCommand,
+  signalProcess,
+} from "../../../tooling/proof-runner/process-group.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
@@ -50,7 +54,7 @@ function killLeaked(command) {
   for (const line of leaked.stdout.split("\n"))
     if (/^\d+$/u.test(line) && Number(line) > 1) {
       try {
-        process.kill(Number(line), "SIGKILL");
+        signalProcess(Number(line), "SIGKILL");
       } catch (cause) {
         // Already gone between the listing and the signal.
         if (cause?.code !== "ESRCH") throw cause;
@@ -234,7 +238,7 @@ test("finish signals nothing unless given a real process group", () => {
         "sh",
         [
           "-c",
-          `kill() { echo "kill $*"; return 1; }; . ${shellWord(finish)}`,
+          `${mockSignalCommand()} . ${shellWord(finish)}`,
           "sh",
           "256",
           "15",

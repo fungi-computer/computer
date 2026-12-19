@@ -11,6 +11,7 @@
 //      command again, and a new id recovers on a fresh VM boot.
 //
 // Run with the other on-box proofs: `leg1.sh exec-interruption`.
+import { sudoSignalArgs } from "../../../tooling/proof-runner/process-group.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -228,7 +229,7 @@ try {
   assert.equal((await status(worker, interruptedId)).status, "running");
 
   if (onVm) {
-    execFileSync("sudo", ["-n", "kill", "-KILL", String(runningVmPid())]);
+    execFileSync("sudo", sudoSignalArgs(runningVmPid(), "KILL"));
   } else {
     throw new Error(
       "the interruption proof needs the on-box VM runtime (COMPUTER_PROOF_RUNTIME=celld)",

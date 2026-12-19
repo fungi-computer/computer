@@ -25,18 +25,18 @@ async function fixture(run) {
         assert.equal(options.backend, "hosted:vm");
         assert.equal(options.timeoutMs, 30_000);
         // Run the packaged engine. Only the test Workspace's mount path is substituted.
-        const process = spawn(executable, [], { cwd: root, stdio: "pipe" });
+        const child = spawn(executable, [], { cwd: root, stdio: "pipe" });
         let stdout = "",
           stderr = "";
-        process.stdout.setEncoding("utf8").on("data", (data) => {
+        child.stdout.setEncoding("utf8").on("data", (data) => {
           stdout += data;
         });
-        process.stderr.setEncoding("utf8").on("data", (data) => {
+        child.stderr.setEncoding("utf8").on("data", (data) => {
           stderr += data;
         });
         const settled = new Promise((resolve, reject) => {
-          process.once("error", reject);
-          process.once("close", (exitCode) =>
+          child.once("error", reject);
+          child.once("close", (exitCode) =>
             resolve({
               status: exitCode === 0 ? "completed" : "failed",
               exitCode,
@@ -48,11 +48,11 @@ async function fixture(run) {
             }),
           );
         });
-        process.stdin.end(options.stdin);
+        child.stdin.end(options.stdin);
         return {
           result: () => settled,
           [Symbol.dispose]() {
-            if (process.exitCode === null) process.kill();
+            if (child.exitCode === null) child.kill();
           },
         };
       },

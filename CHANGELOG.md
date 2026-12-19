@@ -1,5 +1,20 @@
 # @fungi.computer/computer
 
+## 0.25.6
+
+### Patch Changes
+
+- Changes since 0.25.5:
+
+  - fix(repository): separate self-signals and guard indirect process launches
+  - fix(repository): route process signals through validated owners
+  - fix(repository): require checked targets for shell signals
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.45.7
+  - @fungi.computer/cordyceps@0.5.2
+
 ## 0.25.5
 
 ### Patch Changes

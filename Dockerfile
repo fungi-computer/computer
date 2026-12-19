@@ -77,7 +77,7 @@ COPY --chmod=755 container/fungi-services /usr/local/bin/fungi-services
 COPY container/runtime-privileges.mjs /opt/fungi/
 COPY --from=terminal /opt/fungi/runtime-privileges.node /opt/fungi/
 COPY --from=terminal /opt/fungi/node_modules /opt/fungi/node_modules
-COPY container/package.json container/computer-init.mjs container/computer-start.sh container/fungi-services.mjs container/services-render.mjs container/resource-bounds.mjs container/terminal-server.mjs container/terminal-runtime.mjs container/terminal-protocol.mjs container/sshd_config /opt/fungi/
+COPY container/package.json container/computer-init.mjs container/computer-start.sh container/fungi-services.mjs container/services-render.mjs container/process-signals.mjs container/resource-bounds.mjs container/terminal-server.mjs container/terminal-runtime.mjs container/terminal-protocol.mjs container/sshd_config /opt/fungi/
 COPY container/terminal-assets/bashrc container/terminal-assets/git-prompt.sh container/terminal-assets/global-tools.sh /opt/fungi/terminal-assets/
 RUN chmod -R a+rX /opt/fungi \
   && printf '\n. /opt/fungi/terminal-assets/bashrc\n' >> /etc/bash.bashrc \
