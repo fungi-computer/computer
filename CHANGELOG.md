@@ -1,5 +1,12 @@
 # @fungi.computer/computer
 
+## 0.25.13
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/agar@0.45.14
+
 ## 0.25.12
 
 ### Patch Changes
