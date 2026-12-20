@@ -1,5 +1,14 @@
 # @fungi.computer/computer
 
+## 0.25.23
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/knapsack@0.4.81
+  - @fungi.computer/computer-contract@0.6.61
+  - @fungi.computer/agar@0.46.7
+
 ## 0.25.22
 
 ### Patch Changes
