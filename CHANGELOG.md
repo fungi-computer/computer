@@ -1,5 +1,28 @@
 # @fungi.computer/computer
 
+## 0.25.19
+
+### Patch Changes
+
+- Changes since 0.25.18:
+
+  - fix(tooling): pack each package once for every stranger proof
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.46.3
+  - @fungi.computer/cairn@0.1.2
+  - @fungi.computer/computer-contract@0.6.58
+  - @fungi.computer/cordyceps@0.5.3
+  - @fungi.computer/knapsack@0.4.78
+  - @fungi.computer/seam@0.2.26
+  - @fungi.computer/watchdog@0.4.2
+
 ## 0.25.18
 
 ### Patch Changes

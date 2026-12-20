@@ -1,6 +1,6 @@
 {
   "name": "@fungi.computer/computer",
-  "version": "0.25.18",
+  "version": "0.25.19",
   "author": "Levi <levi@technomancy.dev>",
   "description": "Cloudflare Computer host for one durable Fungi Computer",
   "type": "module",
@@ -76,15 +76,15 @@
     "assemble:image": "node scripts/assemble-image.mjs"
   },
   "dependencies": {
-    "@fungi.computer/agar": "0.46.2",
-    "@fungi.computer/cairn": "0.1.1",
-    "@fungi.computer/capnweb": "0.12.0-fungi.1",
-    "@fungi.computer/cloudflare-computer": "0.2.1-fungi.7",
-    "@fungi.computer/cordyceps": "0.5.2",
-    "@fungi.computer/knapsack": "0.4.77",
-    "@fungi.computer/seam": "0.2.25",
-    "@fungi.computer/watchdog": "0.4.1",
-    "@fungi.computer/computer-contract": "0.6.57",
+    "@fungi.computer/agar": "0.46.3",
+    "@fungi.computer/cairn": "0.1.2",
+    "@fungi.computer/capnweb": "0.12.0-fungi.2",
+    "@fungi.computer/cloudflare-computer": "0.2.1-fungi.8",
+    "@fungi.computer/cordyceps": "0.5.3",
+    "@fungi.computer/knapsack": "0.4.78",
+    "@fungi.computer/seam": "0.2.26",
+    "@fungi.computer/watchdog": "0.4.2",
+    "@fungi.computer/computer-contract": "0.6.58",
     "effect": "4.0.2",
     "just-bash": "3.4.2",
     "zod": "4.4.3",
@@ -114,10 +114,7 @@
         "status": "not-applicable",
         "reason": "Computer runtime owns no generated API documentation surface"
       },
-      "pack": {
-        "status": "not-applicable",
-        "reason": "Computer runtime is bundled into a container image, not independently packed"
-      },
+      "pack": "required",
       "smoke": {
         "status": "not-applicable",
         "reason": "The real Worker-runtime test exercises the full container composition"
