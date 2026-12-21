@@ -134,6 +134,8 @@
     "package/dist/transport-backend.js",
     "package/dist/vault-references.d.ts",
     "package/dist/vault-references.js",
+    "package/dist/workspace-save-deadline.d.ts",
+    "package/dist/workspace-save-deadline.js",
     "package/dist/workspace-stream.d.ts",
     "package/dist/workspace-stream.js",
     "package/package.json"

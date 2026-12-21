@@ -321,6 +321,7 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     operation: OnBoxVmOperation,
     schema: z.ZodType<T>,
     body?: VmRequestBody,
+    beforeSend?: () => void,
   ): Promise<T> {
     let path = `/vms/${this.#vmId}`;
     if (operation === "inventory") path = "/vms";
@@ -332,8 +333,15 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     }, vmControlTimeoutMs);
     const signal = deadline.signal;
     try {
+      const signed = await signedVmRequest(
+        this.#env,
+        this.#placement,
+        url,
+        body,
+      );
+      beforeSend?.();
       const response = await fetch(url, {
-        ...(await signedVmRequest(this.#env, this.#placement, url, body)),
+        ...signed,
         signal,
       });
       if (!response.ok) {
@@ -414,11 +422,16 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     }
   }
 
-  async discardForRestart(runtimeId: string) {
+  async discardForRestart(runtimeId: string, beforeDiscard: () => void) {
     try {
-      await this.#call("discard", z.strictObject({ ok: z.literal(true) }), {
-        runtimeId,
-      });
+      await this.#call(
+        "discard",
+        z.strictObject({ ok: z.literal(true) }),
+        {
+          runtimeId,
+        },
+        beforeDiscard,
+      );
       return true;
     } catch (cause) {
       if (

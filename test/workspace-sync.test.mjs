@@ -8,7 +8,11 @@ import { fileURLToPath, pathToFileURL, URL } from "node:url";
 import { resolve } from "node:path";
 import { build } from "esbuild";
 import { tsImport } from "tsx/esm/api";
-import { newWebSocketRpcSession } from "@fungi.computer/capnweb";
+import {
+  newWebSocketRpcSession,
+  RpcStub,
+  RpcTarget,
+} from "@fungi.computer/capnweb";
 import { computerTransportBackend } from "../dist/transport-backend.js";
 import { createWorkspaceFilesPort } from "../dist/files.js";
 
@@ -447,6 +451,7 @@ async function runCommand({
               pulls++;
               if (persistent || pulls === 1) fail();
               return {
+                openFilesFlushed: true,
                 currentCursor: { rev: 1, path: null },
                 appliedPushCursor: pushed,
                 stream: stream([
@@ -604,4 +609,88 @@ test("provider preserves binary views, ranged I/O and encoded reads", async () =
     await workspace.close();
     db.close();
   }
+});
+
+test("Workspace requests open-file confirmation only for a teardown checkpoint", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  const requests = [];
+  let confirmed = false;
+  let barrierConfirmed = false;
+  let writesBlocked = false;
+  class Barrier extends RpcTarget {
+    [Symbol.dispose]() {
+      writesBlocked = false;
+    }
+  }
+  const cursor = { rev: 0, path: null };
+  const workspace = new Workspace({
+    storage: {
+      sql: {
+        exec(query, ...bindings) {
+          const rows = db.prepare(query).all(...bindings);
+          return { toArray: () => rows };
+        },
+      },
+    },
+    backends: [
+      {
+        id: "checkpoint",
+        type: "snapshot-fixture",
+        connect: async () => ({
+          sync: "remote",
+          runtimeId: "checkpoint-runtime",
+          close: async () => undefined,
+          rpc: {
+            sync: {
+              watermarks: async () => ({
+                currentRev: 0,
+                pushRev: 0,
+                fetchCursor: cursor,
+              }),
+              fetchChanges: async (input) => {
+                requests.push(input.flushOpenFiles);
+                const snapshot = {
+                  currentCursor: cursor,
+                  appliedPushCursor: cursor,
+                  stream: stream([]),
+                };
+                if (confirmed) snapshot.openFilesFlushed = true;
+                if (input.holdWrites && barrierConfirmed) {
+                  writesBlocked = true;
+                  snapshot.writeBarrier = new RpcStub(new Barrier());
+                }
+                return snapshot;
+              },
+            },
+            shell: {},
+          },
+        }),
+      },
+    ],
+  });
+  t.after(async () => {
+    await workspace.close();
+    db.close();
+  });
+  await workspace.pull("checkpoint");
+  assert.deepEqual(requests, [undefined]);
+  await assert.rejects(
+    workspace.pull("checkpoint", { flushOpenFiles: true }),
+    /could not confirm.*open files.*saved/u,
+  );
+  assert.deepEqual(requests, [undefined, true]);
+  confirmed = true;
+  await workspace.pull("checkpoint", { flushOpenFiles: true });
+  assert.deepEqual(requests, [undefined, true, true]);
+  const controller = new globalThis.AbortController();
+  await assert.rejects(
+    workspace.blockWrites("checkpoint", controller.signal),
+    /did not confirm.*writes are paused/,
+  );
+  barrierConfirmed = true;
+  const barrier = await workspace.blockWrites("checkpoint", controller.signal);
+  assert.equal(writesBlocked, true);
+  barrier.assertHeld();
+  barrier[Symbol.dispose]();
+  assert.equal(writesBlocked, false);
 });

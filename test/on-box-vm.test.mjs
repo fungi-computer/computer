@@ -330,6 +330,7 @@ test("a VM restart refuses a different generation before sending a mutation", as
 
 test("a worker can connect to an old supervisor but cannot discard there", async (t) => {
   let status = 404;
+  let checkpointChecks = 0;
   t.mock.method(globalThis, "fetch", async (_url, init) => {
     if (init.method === "GET") {
       assert.equal(init.headers.get("x-computer-vm-health"), "1");
@@ -342,11 +343,22 @@ test("a worker can connect to an old supervisor but cannot discard there", async
     return new globalThis.Response(null, { status });
   });
   await host.markHealthy("first");
-  assert.equal(await host.discardForRestart("first"), false);
+  assert.equal(
+    await host.discardForRestart("first", () => {
+      checkpointChecks++;
+    }),
+    false,
+  );
   assert.equal((await host.status()).healthy, true);
   status = 503;
   await assert.rejects(host.markHealthy("first"), { status });
-  await assert.rejects(host.discardForRestart("first"), { status });
+  await assert.rejects(
+    host.discardForRestart("first", () => {
+      checkpointChecks++;
+    }),
+    { status },
+  );
+  assert.equal(checkpointChecks, 2);
 });
 
 test("a health-aware supervisor refusing the signed health update blocks connect", async (t) => {
@@ -371,4 +383,19 @@ test("a health-aware supervisor refusing the signed health update blocks connect
     status: 404,
   });
   assert.deepEqual(calls, ["POST", "GET"]);
+});
+
+test("Restart rechecks its file checkpoint after signing and before sending discard", async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    requests.push(url);
+    return globalThis.Response.json({ ok: true });
+  });
+  await assert.rejects(
+    host.discardForRestart("first", () => {
+      throw new Error("file checkpoint connection closed");
+    }),
+    /checkpoint connection closed/,
+  );
+  assert.deepEqual(requests, []);
 });

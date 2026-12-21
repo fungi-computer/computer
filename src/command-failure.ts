@@ -81,7 +81,7 @@ export function describeCommandFailure(
         stdout: "",
         truncated: false,
         stderr:
-          "The command did not start because the Computer stopped responding. Try again or ask its owner to restart it. A restart loses unsaved files.",
+          "The command did not start because the Computer stopped responding. Try again or ask its owner to restart it. Restart will be refused if its files cannot be saved.",
       },
     };
   if (input.hosted && input.stage === "dispatched") {

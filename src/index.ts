@@ -1,3 +1,7 @@
+import {
+  withWorkspaceSaveDeadline,
+  WorkspaceSaveTimedOutError,
+} from "./workspace-save-deadline.js";
 import { rememberRuntimeId, TerminalSync } from "./terminal-sync.js";
 import {
   FleetGrantRefused,
@@ -40,6 +44,7 @@ import {
   getWorkspace,
   SQLiteWorkspaceProvider,
   Workspace,
+  type WorkspaceWriteBarrier,
   WorkspaceProxy,
   WorkspaceServiceProxy,
   type WorkspaceStub,
@@ -54,6 +59,8 @@ import {
 } from "@fungi.computer/cloudflare-computer/backends/worker-shell/backend";
 import {
   withWorkspaceContainer,
+  WorkspaceContainerAPI,
+  type WorkspaceContainerOptions,
   type IWorkspaceContainerAPI,
 } from "@fungi.computer/cloudflare-computer/backends/container";
 import { DurableObject } from "cloudflare:workers";
@@ -694,9 +701,11 @@ class ContainerComputer extends ContainerComputerBase {
     return [];
   }
 
-  public override getWorkspaceContainer() {
+  public override getWorkspaceContainer(
+    options: WorkspaceContainerOptions = {},
+  ) {
     assertComputerContainersEnabled(this.bindings.HOSTED_COMPUTERS);
-    return super.getWorkspaceContainer();
+    return new WorkspaceContainerAPI(this.state, options);
   }
 
   /**
@@ -838,31 +847,74 @@ class ContainerComputer extends ContainerComputerBase {
   }
 
   /** Save live terminal edits without booting a stopped backend. */
+  protected saveTerminalWorkspace(
+    backing: HostedBacking,
+    runtimeId: string,
+    holdWrites: true,
+  ): Promise<WorkspaceWriteBarrier>;
+  protected saveTerminalWorkspace(
+    backing: HostedBacking,
+    runtimeId?: string,
+  ): Promise<void>;
   protected async saveTerminalWorkspace(
     backing: HostedBacking,
     runtimeId?: string,
-  ): Promise<void> {
+    holdWrites = false,
+  ): Promise<WorkspaceWriteBarrier | void> {
     const id = attachedBackendId(backing);
     // Fleet retains the platform generation across DO reconstruction; the
     // in-memory start callback alone cannot identify an already-running VM.
     rememberRuntimeId(this.#runtimeIds, id, backing, runtimeId);
-    const current = await this.#runningRuntime(backing);
-    if (!current.running) return;
-    if (current.runtimeId === null)
-      throw new Error(
-        "Cannot save a running Computer without its runtime identity",
-      );
-    const saves = this.#runtimeSaves.get(id) ?? new Set<RuntimeSaveLease>();
-    const lease = { runtimeId: current.runtimeId };
-    saves.add(lease);
-    this.#runtimeSaves.set(id, saves);
+    let releaseLease: (() => void) | undefined;
+    let writeBarrier: WorkspaceWriteBarrier | undefined;
     try {
-      const workspace = await this.readyWorkspace();
-      await workspace.push(id);
-      await workspace.pull(id);
+      return await withWorkspaceSaveDeadline(async (signal, deadlineAt) => {
+        const current = await this.#runningRuntime(backing);
+        signal.throwIfAborted();
+        if (!current.running) {
+          if (runtimeId !== undefined)
+            throw new Error(
+              "The Computer exited before its Workspace could be saved",
+            );
+          return;
+        }
+        if (runtimeId !== undefined && current.runtimeId !== runtimeId)
+          throw new Error(
+            "The Computer changed before its files could be saved",
+          );
+        if (current.runtimeId === null)
+          throw new Error(
+            "Cannot save a running Computer without its runtime identity",
+          );
+        const saves = this.#runtimeSaves.get(id) ?? new Set<RuntimeSaveLease>();
+        const lease = { runtimeId: current.runtimeId, deadlineAt };
+        saves.add(lease);
+        this.#runtimeSaves.set(id, saves);
+        releaseLease = () => {
+          saves.delete(lease);
+          if (saves.size === 0) this.#runtimeSaves.delete(id);
+        };
+        const workspace = await this.readyWorkspace();
+        signal.throwIfAborted();
+        await workspace.push(id);
+        signal.throwIfAborted();
+        if (holdWrites) {
+          const held = await workspace.blockWrites(id, signal);
+          if (signal.aborted) {
+            held[Symbol.dispose]();
+            signal.throwIfAborted();
+          }
+          writeBarrier = held;
+        }
+        await workspace.pull(id, { flushOpenFiles: true });
+        signal.throwIfAborted();
+        return writeBarrier;
+      });
+    } catch (cause) {
+      writeBarrier?.[Symbol.dispose]();
+      throw cause;
     } finally {
-      saves.delete(lease);
-      if (saves.size === 0) this.#runtimeSaves.delete(id);
+      releaseLease?.();
     }
   }
 
@@ -1137,6 +1189,21 @@ class ContainerComputer extends ContainerComputerBase {
   }
 }
 
+/** Restart cannot discard the runtime when its required save fails. */
+class ComputerRestartSaveFailedError extends Error {
+  constructor(cause: unknown) {
+    const reason =
+      cause instanceof Error ? cause.message : "internal save error";
+    super(
+      cause instanceof WorkspaceSaveTimedOutError
+        ? `Restart cancelled: ${reason}`
+        : `Restart cancelled: the Computer's files could not be saved. ${reason}`,
+      { cause },
+    );
+    this.name = "ComputerRestartSaveFailedError";
+  }
+}
+
 /** One upstream Cloudflare Workspace that advertises and runs its capabilities. */
 export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   #initializing: Promise<ComputerInitializationResult> | undefined;
@@ -1244,21 +1311,24 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     return this.state.storage.get<string>("computer:unresponsive:" + backendId);
   }
 
-  /** Only the admitted owner may discard the exact generation they confirmed. */
+  /** Save before the admitted owner restarts the exact generation they confirmed. */
   protected async discardHostedRuntime(
     authority: ComputerGrant,
     runtimeId: string,
   ) {
     const computerId = this.computerName();
     if (computerId === undefined) throw new FleetGrantRefused();
-    const now = Date.now();
-    for (const action of ["stop", "start"] as const) {
-      if (
-        checkComputerGrant(authority, { computerId, action, now }).kind !==
-        "admitted"
-      )
-        throw new FleetGrantRefused();
-    }
+    const assertAuthority = () => {
+      const now = Date.now();
+      for (const action of ["stop", "start"] as const) {
+        if (
+          checkComputerGrant(authority, { computerId, action, now }).kind !==
+          "admitted"
+        )
+          throw new FleetGrantRefused();
+      }
+    };
+    assertAuthority();
     const route = this.hostedRoute();
     if (
       !route ||
@@ -1266,18 +1336,67 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       (await this.unresponsiveRuntime(route.id)) !== runtimeId
     )
       return false;
+    const saveWorkspace = async (savingRuntimeId: string) => {
+      let checkpoint: WorkspaceWriteBarrier;
+      try {
+        checkpoint = await this.saveTerminalWorkspace(
+          route.backing,
+          savingRuntimeId,
+          true,
+        );
+      } catch (cause) {
+        throw new ComputerRestartSaveFailedError(cause);
+      }
+      try {
+        assertAuthority();
+        return {
+          assertHeld() {
+            try {
+              checkpoint.assertHeld();
+            } catch (cause) {
+              throw new ComputerRestartSaveFailedError(cause);
+            }
+          },
+          [Symbol.dispose]() {
+            checkpoint[Symbol.dispose]();
+          },
+        };
+      } catch (cause) {
+        checkpoint[Symbol.dispose]();
+        throw cause;
+      }
+    };
     const host =
       route.backing.kind === "platform-container"
-        ? this.getWorkspaceContainer()
+        ? this.getWorkspaceContainer({ saveWorkspace })
         : this.onBoxVmHost(route.backing.hostId);
-    if (!(await host.discardForRestart(runtimeId))) return false;
-    this.#processes.endedByRestart(route.id);
-    await this.workspace().close();
-    return true;
+    const current = await host.status();
+    if (!current.running || current.runtimeId !== runtimeId) return false;
+    // VM Restart has its own generation fence; the container host owns its
+    // save gate so cold retries and other callers cannot bypass it.
+    const checkpoint =
+      route.backing.kind === "on-box-vm"
+        ? await saveWorkspace(runtimeId)
+        : undefined;
+    try {
+      if (
+        !(await host.discardForRestart(runtimeId, () =>
+          checkpoint?.assertHeld(),
+        ))
+      )
+        return false;
+      this.#processes.endedByRestart(route.id);
+      await this.workspace().close();
+      return true;
+    } finally {
+      checkpoint?.[Symbol.dispose]();
+    }
   }
 
   /** Preserve a refused probe through a failed save as well as a failed Start. */
   protected unresponsiveComputer(cause: unknown) {
+    if (cause instanceof ComputerRestartSaveFailedError)
+      return { error: "save_failed" as const, message: cause.message };
     const error =
       cause instanceof Error && cause.name === "ComputerSaveFailedError"
         ? cause.cause

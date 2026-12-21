@@ -96,6 +96,33 @@ compare-and-replace save pulls first, so a newer terminal edit surfaces as an
 honest conflict instead of a silent overwrite, while a blind write still
 overwrites the container's copy.
 
+An owner's Restart saves the confirmed runtime through the same push/pull
+synchronization before stopping it. A failed save cancels Restart and names the
+cause; it never falls back to discarding unsaved files. Runtime identity fences
+both reconnection during the save and the eventual stop. A teardown save
+requests an open-file checkpoint and requires its flush confirmation. Ordinary
+synchronization does not request that proof, so an already-running older guest
+can continue ordinary work. An older guest cannot qualify a teardown save: Stop
+or Restart refuses until it can confirm the flush, without a destructive
+fallback. Upgrade the daemon before relying on its new checkpoint operation. The
+container owner also gates cold-launch retries on a verified save. With no save
+port, or when saving fails, it keeps the attached generation instead of
+destroying it. An unexpected exit retains its durable identity and refuses
+automatic replacement, including after object reconstruction. A guest that has
+already exited cannot be flushed; this preserves its remaining attached data,
+not bytes already lost in the crash. Restart holds new guest writes from the
+checkpoint through teardown.
+
+Restart allows 30 seconds for its shared Workspace save. Expiry returns
+`save_failed` with “Restart cancelled: saving files timed out after 30s”,
+releases reconnect admission, and prevents a late save from proceeding to
+destruction. A guest checkpoint holds a write barrier across the snapshot and
+teardown; container and VM paths recheck it immediately before dispatching
+destruction. Failure, timeout or lost transport refuses Restart and releases the
+checkpoint. Canonical host edits remain in durable Workspace storage. Disk-shim
+guests refuse this checkpoint because external disk writers bypass the VFS
+barrier.
+
 ## Create with an environment, files and setup
 
 Hub's Computer create request accepts `env`, `files` and `setupScript` alongside

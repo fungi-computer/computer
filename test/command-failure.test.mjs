@@ -169,6 +169,10 @@ test("a refused Computer probe proves that dispatch never happened", () => {
     });
     assert.equal(result.kind, "not_started");
     assert.match(result.output.stderr, /owner.*restart/i);
+    assert.match(
+      result.output.stderr,
+      /Restart will be refused if its files cannot be saved/u,
+    );
     assert.doesNotMatch(result.output.stderr, /private diagnostic/);
   }
 });

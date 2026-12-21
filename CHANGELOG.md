@@ -1,5 +1,26 @@
 # @fungi.computer/computer
 
+## 0.26.0
+
+### Minor Changes
+
+- Changes since 0.25.26:
+
+  - fix(computer): make checkpoint cleanup explicit
+  - fix(computer): bound restart saves and hold guest writes
+  - fix(computer): require flush proof only for teardown saves
+  - fix(computer)!: require a verified save before container teardown
+  - fix(computer): save workspace before owner restart
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.48.0
+  - @fungi.computer/cordyceps@0.5.4
+  - @fungi.computer/knapsack@0.5.1
+  - @fungi.computer/computer-contract@0.6.64
+
 ## 0.25.26
 
 ### Patch Changes
