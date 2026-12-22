@@ -9,13 +9,6 @@ import {
   trackComputerResponse,
   reconnectForSave,
   type RuntimeSaveLease,
-  saveAndStopForBump as saveHostedRuntimeForBump,
-  type SaveAndStopForBumpInput,
-  type SaveAndStopForBumpResult,
-} from "./fleet/lifecycle.js";
-export type {
-  SaveAndStopForBumpInput,
-  SaveAndStopForBumpResult,
 } from "./fleet/lifecycle.js";
 import { boundExecStream } from "./exec-output.js";
 import {
@@ -933,31 +926,6 @@ class ContainerComputer extends ContainerComputerBase {
     return this.getWorkspaceContainer().status();
   }
 
-  /** Execute inside the host's durable job; never enqueue another job here. */
-  protected async saveAndStopForBump(
-    input: SaveAndStopForBumpInput,
-  ): Promise<SaveAndStopForBumpResult> {
-    const id = attachedBackendId({ kind: "on-box-vm", hostId: input.hostId });
-    const saves = this.#runtimeSaves.get(id) ?? new Set<RuntimeSaveLease>();
-    saves.add(input);
-    this.#runtimeSaves.set(id, saves);
-    try {
-      return await saveHostedRuntimeForBump(
-        input,
-        {
-          requireHostedRoute: () => this.requireHostedRoute(),
-          onBoxVmHost: (hostId) => this.onBoxVmHost(hostId),
-          syncRecycledWorkspace: (backing) =>
-            this.saveTerminalWorkspace(backing),
-        },
-        this.state.storage,
-      );
-    } finally {
-      saves.delete(input);
-      if (saves.size === 0) this.#runtimeSaves.delete(id);
-    }
-  }
-
   /** The metered container host behind one hosted backend. */
   protected hostedContainerHost(
     backing: HostedBacking,
@@ -1287,6 +1255,11 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     super(ctx, env);
     // Reconstruction revokes unfinished exec authority before the first RPC.
     void this.#executions;
+  }
+
+  /** The fleet stopped this backend to make room; its running commands ended with it. */
+  protected endedByBump(backendId: string): void {
+    this.#processes.endedByRestart(backendId);
   }
 
   /** The fleet slept this backend after it sat idle; its running commands ended with it. */
@@ -3333,6 +3306,7 @@ export {
   onBoxVmIngress,
   onBoxVmExitEventSchema,
   type OnBoxVmExitEvent,
+  type OnBoxVmInventory,
   type OnBoxVmEnv,
   type OnBoxVmOperation,
   type OnBoxVmSshCertificate,

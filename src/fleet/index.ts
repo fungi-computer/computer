@@ -51,6 +51,9 @@ export {
   FleetGrantRefused,
   type FleetLifecyclePorts,
   type FleetLifecycleFact,
+  saveAndStopForBumpSchema,
+  type SaveAndStopForBumpInput,
+  type SaveAndStopForBumpResult,
 } from "./lifecycle.js";
 export { createFleetComputers } from "./computers.js";
 export {

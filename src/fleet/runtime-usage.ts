@@ -48,6 +48,9 @@ export class ComputerRuntimeUsage {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS hub_computer_runtime_restart (runtime_id TEXT PRIMARY KEY) STRICT",
     );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS hub_computer_runtime_bump (runtime_id TEXT PRIMARY KEY) STRICT",
+    );
   }
 
   /** Bind meters retained from before slot tokens, including pending final intervals. */
@@ -180,8 +183,37 @@ export class ComputerRuntimeUsage {
     );
   }
 
+  /** Written before the host is asked to stop a saved runtime to make room. */
+  bumping(runtimeId: string): void {
+    this.sql.exec(
+      "INSERT OR IGNORE INTO hub_computer_runtime_bump (runtime_id) VALUES (?)",
+      runtimeId,
+    );
+  }
+
+  /** The runtime was kept, or is still running: nothing made room. */
+  bumpWithdrawn(runtimeId: string): void {
+    this.sql.exec(
+      "DELETE FROM hub_computer_runtime_bump WHERE runtime_id=?",
+      runtimeId,
+    );
+  }
+
+  /** Whether the last runtime was stopped to make room; the next start clears it. */
+  stoppedByBump(): boolean {
+    this.ensure();
+    return (
+      this.sql.exec("SELECT 1 FROM hub_computer_runtime_bump LIMIT 1").toArray()
+        .length > 0
+    );
+  }
+
   started(start: ContainerRuntimeStart): void {
     this.ensure();
+    this.sql.exec(
+      "DELETE FROM hub_computer_runtime_bump WHERE runtime_id<>?",
+      start.runtimeId,
+    );
     this.sql.exec(
       "DELETE FROM hub_computer_runtime_exit WHERE backing=?",
       JSON.stringify(start.backing),
@@ -423,6 +455,8 @@ export class ComputerRuntimeUsage {
       );
       return;
     }
+    // Seen running after a bump that was cut off: the bump did not stop it.
+    this.bumpWithdrawn(runtimeId);
     this.sql.exec(
       "UPDATE hub_computer_runtime_usage SET observed_at = ? WHERE runtime_id = ? AND ended = 0 AND observed_at < ? AND observed_at <= ?",
       observed.at,

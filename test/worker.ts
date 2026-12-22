@@ -80,6 +80,71 @@ export type ProcessRuntimeEventContractProof = readonly [
 
 /** Test-only route into the protected host seam; production exposes no PTY URL. */
 export class ComputerDO extends NativeComputerDO {
+  /**
+   * The real bump against the real guest and its real save. Only vmd's
+   * runtime-fenced stop is stood in for, by the container's own.
+   */
+  async #bumpGuest(input: unknown) {
+    const { lateStop } = z.object({ lateStop: z.boolean() }).parse(input);
+    const deadlineAt = Date.now() + 35_000;
+    let saves = 0;
+    const route = this.requireHostedRoute();
+    const guest = this.hostedContainerHost(route.backing);
+    const { runtimeId } = await guest.status();
+    if (!runtimeId) throw new Error("Bump proof has no runtime");
+    const backing = { kind: "on-box-vm", hostId: "bump-proof" } as const;
+    const state = async () => ({
+      running: (await guest.status()).running,
+      runtimeId,
+      exit: null,
+    });
+    const fleet = new FleetLifecycle({
+      storage: this.state.storage,
+      alarm: this.state,
+      computerId: this.state.id.toString(),
+      runtimeWatchMs: undefined,
+      backend: {
+        state: this.state,
+        onBoxVmHost: () => ({
+          state,
+          inventory: () => Promise.resolve([]),
+          destroy: () => Promise.reject(new Error("A bump never destroys")),
+          discardForRestart: async (_runtimeId, beforeDiscard) => {
+            beforeDiscard();
+            await this.state.container?.destroy();
+            return true;
+          },
+        }),
+        hostedContainerHost: () => guest,
+        readyWorkspace: () => this.readyWorkspace(),
+        workspace: () => this.workspace(),
+        syncRecycledWorkspace: async () => {
+          await this.saveTerminalWorkspace(route.backing, runtimeId);
+          saves++;
+          // The save worked, but too late for the start that wanted the room.
+          if (lateStop) await scheduler.wait(deadlineAt - Date.now() + 1);
+        },
+        attachedBackends: () => this.attachedBackends(),
+        describeBackends: () => this.describeBackends(),
+        requireHostedRoute: () => this.requireHostedRoute(),
+        containerRunning: () => this.containerRunning(route.backing),
+        endedByIdleSleep: () => undefined,
+        hasRunningProcesses: () => false,
+        vmQueuePosition: () => Promise.resolve(null),
+      },
+    });
+    fleet.usage.started({
+      runtimeId,
+      backing,
+      size: this.computerSize(),
+      startedAt: Date.now(),
+    });
+    const outcome = await fleet.saveAndStopForBump(
+      { hostId: backing.hostId, runtimeId, deadlineAt },
+      () => undefined,
+    );
+    return { outcome, saves };
+  }
   readonly #carriagePresenters = new Map<string, string>();
   #carriageOpens = 0;
   #carriageRenewals = 0;
@@ -927,9 +992,12 @@ export class ComputerDO extends NativeComputerDO {
     }
     if (
       (url.pathname === "/test-container-stop" ||
+        url.pathname === "/test-container-bump" ||
         url.pathname === "/test-container-idle") &&
       request.method === "POST"
     ) {
+      if (url.pathname === "/test-container-bump")
+        return Response.json(await this.#bumpGuest(await request.json()));
       // Exercise the real fleet stop and native Workspace against the proof guest.
       const fleet: FleetLifecycle = new FleetLifecycle({
         storage: this.state.storage,
@@ -943,6 +1011,8 @@ export class ComputerDO extends NativeComputerDO {
             return {
               state: () => host.state(),
               destroy: () => host.destroy(),
+              discardForRestart: (runtimeId, beforeDiscard) =>
+                host.discardForRestart(runtimeId, beforeDiscard),
               inventory: async () =>
                 (await host.inventory()).map((entry) =>
                   url.pathname === "/test-container-idle" &&
@@ -1624,6 +1694,7 @@ export default {
     if (
       url.pathname === "/host-container-destroy" ||
       url.pathname === "/host-container-stop" ||
+      url.pathname === "/host-container-bump" ||
       url.pathname === "/host-container-idle"
     ) {
       // SAFETY: the fixture's named DO binding reaches its test-only protected host seam.

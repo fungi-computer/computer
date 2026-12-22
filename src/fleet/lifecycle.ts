@@ -28,6 +28,13 @@ import type { ComputerGrant } from "./wire.js";
 export const poolFullReason =
   "this server ran low on space. Saved Workspace files are safe. Unsaved work was lost.";
 
+/** What the owner reads after this Computer made room on a full server. */
+export const madeRoomReason =
+  "its server was full and a Pro Team's Computer needed the room. Your files were saved. Programs that were running have ended.";
+
+/** vmd's own exit words for a stop fenced to one runtime (`discard`). */
+const fencedStopReason = "owner restart";
+
 /** A required save failed; stopping would discard the guest's edits. */
 export class ComputerSaveFailedError extends Error {
   constructor(cause: unknown) {
@@ -77,7 +84,10 @@ export type FleetLifecyclePorts = Readonly<{
     };
     onBoxVmHost: (
       hostId: string,
-    ) => Pick<OnBoxVmContainerHost, "state" | "inventory" | "destroy">;
+    ) => Pick<
+      OnBoxVmContainerHost,
+      "state" | "inventory" | "destroy" | "discardForRestart"
+    >;
     hostedContainerHost: (
       backing: HostedBacking,
     ) => Pick<ReturnType<NativeComputerDO["getWorkspaceContainer"]>, "restart">;
@@ -110,13 +120,18 @@ export type FleetLifecyclePorts = Readonly<{
   }>;
 }>;
 
-const saveAndStopForBumpSchema = z.strictObject({
+export const saveAndStopForBumpSchema = z.strictObject({
   hostId: z.string().min(1),
   runtimeId: z.string().min(1),
   deadlineAt: z.number().int().nonnegative(),
 });
 export type SaveAndStopForBumpInput = z.infer<typeof saveAndStopForBumpSchema>;
-export type SaveAndStopForBumpResult = "stopped" | "superseded" | "expired";
+/** Only `stopped` ended the Computer; every other answer left it as it was. */
+export type SaveAndStopForBumpResult =
+  "stopped" | "superseded" | "expired" | "busy";
+
+/** The deadline passed before the stop was sent, so it was not sent. */
+class BumpExpiredError extends Data.TaggedError("BumpExpiredError") {}
 
 /** Workspace may reconnect during a save, but it may never boot or restart the victim. */
 export type RuntimeSaveLease = Readonly<{
@@ -144,42 +159,6 @@ export async function reconnectForSave(
   )
     throw new Error("Computer runtime is no longer available for saving");
   return { runtimeId: current.runtimeId };
-}
-
-/** Check runtime identity and the caller's deadline before destruction. */
-export async function saveAndStopForBump(
-  raw: SaveAndStopForBumpInput,
-  backend: Pick<
-    FleetLifecyclePorts["backend"],
-    "requireHostedRoute" | "onBoxVmHost" | "syncRecycledWorkspace"
-  >,
-  storage: WatchdogSqliteOwner,
-): Promise<SaveAndStopForBumpResult> {
-  const input = saveAndStopForBumpSchema.parse(raw);
-  if (Date.now() >= input.deadlineAt) return "expired";
-  const { backing } = backend.requireHostedRoute();
-  if (backing.kind !== "on-box-vm" || backing.hostId !== input.hostId)
-    return "superseded";
-  const host = backend.onBoxVmHost(input.hostId);
-  const before = await host.state();
-  if (!before.running || before.runtimeId !== input.runtimeId)
-    return "superseded";
-  if (Date.now() >= input.deadlineAt) return "expired";
-  await backend.syncRecycledWorkspace(backing);
-  if (Date.now() >= input.deadlineAt) return "expired";
-  const after = await host.state();
-  if (!after.running || after.runtimeId !== input.runtimeId)
-    return "superseded";
-  if (Date.now() >= input.deadlineAt) return "expired";
-  const recovery = new RuntimeRecovery(storage);
-  recovery.recordStop(backing, input.runtimeId, "saved", "destroyed");
-  try {
-    await host.destroy();
-  } catch (cause) {
-    recovery.recordStop(backing, input.runtimeId, "save-failed", "destroyed");
-    throw cause;
-  }
-  return "stopped";
 }
 
 const vmRecycleAfterMs = 23 * 60 * 60 * 1_000;
@@ -327,6 +306,8 @@ export class FleetLifecycle {
   #recycling: Promise<ComputerVmRecycleError | undefined> | undefined;
   #observing: Promise<HostedBacking[]> | undefined;
   #stopping: Promise<void> | undefined;
+  /** Stops under way that already own this runtime's end. */
+  #destroying = 0;
   #recycleRuntimeId: string | undefined;
   #facts: FleetLifecycleFact[] = [];
 
@@ -794,6 +775,135 @@ export class FleetLifecycle {
     }
   }
 
+  /**
+   * Stop this Computer so another can start, but only with its files saved.
+   * It saves twice: the second, short save takes what the guest wrote during the
+   * first. The stop names the runtime, so a replacement is never ended. A failed
+   * or late save rejects or answers `expired` and the Computer keeps running.
+   * New operations wait here and then run on it, or wake it.
+   */
+  async saveAndStopForBump(
+    raw: SaveAndStopForBumpInput,
+    processesEnded: (backendId: string) => void,
+  ): Promise<SaveAndStopForBumpResult> {
+    const input = saveAndStopForBumpSchema.parse(raw);
+    await this.awaitRuntimeMaintenance();
+    const stopping = this.performBumpStop(input, processesEnded);
+    // Waiting operations only need the end of this attempt, not its failure.
+    this.#stopping = stopping.then(
+      () => undefined,
+      () => undefined,
+    );
+    try {
+      return await stopping;
+    } finally {
+      this.#stopping = undefined;
+    }
+  }
+
+  private async performBumpStop(
+    input: SaveAndStopForBumpInput,
+    processesEnded: (backendId: string) => void,
+  ): Promise<SaveAndStopForBumpResult> {
+    this.usage.ensure();
+    if (Date.now() >= input.deadlineAt) return "expired";
+    const row = this.usage
+      .open()
+      .find((runtime) => runtime.runtimeId === input.runtimeId);
+    if (
+      row?.backing.kind !== "on-box-vm" ||
+      row.backing.hostId !== input.hostId
+    )
+      return "superseded";
+    if (this.hasPendingOperations || this.#destroying > 0) return "busy";
+    const { backing, runtimeId } = row;
+    const now = Date.now();
+    const token = this.usage.slotToken(runtimeId);
+    await this.recordGuestActivityBestEffort(runtimeId, backing, now);
+    for (let save = 0; save < 2; save++) {
+      await this.ports.backend.syncRecycledWorkspace(backing, runtimeId);
+      if (Date.now() >= input.deadlineAt) return "expired";
+    }
+    const stopped = await this.discardSavedVm(
+      this.ports.backend.onBoxVmHost(input.hostId),
+      backing,
+      runtimeId,
+      () => {
+        if (Date.now() >= input.deadlineAt) throw new BumpExpiredError();
+      },
+    );
+    if (stopped !== "stopped") return stopped;
+    processesEnded(attachedBackendId(backing));
+    this.closeStoppedRuntime(runtimeId, token, now);
+    return "stopped";
+  }
+
+  /**
+   * End one saved VM. Why it stopped is durable before the host is asked, so an
+   * object that dies between the two still tells the owner; a VM that turns out
+   * to be running takes that back.
+   */
+  private async discardSavedVm(
+    host: Pick<OnBoxVmContainerHost, "state" | "discardForRestart">,
+    backing: HostedBacking,
+    runtimeId: string,
+    beforeStop: () => void,
+  ): Promise<"stopped" | "superseded" | "expired"> {
+    const recovery = new RuntimeRecovery(this.ports.storage);
+    const keep = () => {
+      this.ports.storage.transactionSync(() => {
+        this.usage.bumpWithdrawn(runtimeId);
+        recovery.recordStop(
+          backing,
+          runtimeId,
+          "save-failed",
+          fencedStopReason,
+        );
+      });
+    };
+    this.ports.storage.transactionSync(() => {
+      this.usage.bumping(runtimeId);
+      recovery.recordStop(backing, runtimeId, "saved", fencedStopReason);
+    });
+    const request = { sent: false };
+    try {
+      const stopped = await host.discardForRestart(runtimeId, () => {
+        beforeStop();
+        request.sent = true;
+      });
+      if (stopped) return "stopped";
+    } catch (cause) {
+      // The host may have stopped it and lost the answer: ask what is there.
+      if (request.sent) {
+        const current = await host.state();
+        if (!current.running || current.runtimeId !== runtimeId)
+          return "stopped";
+      }
+      keep();
+      if (cause instanceof BumpExpiredError) return "expired";
+      throw cause;
+    }
+    // The host refused: this runtime is already ending or gone, by another hand.
+    keep();
+    return "superseded";
+  }
+
+  private closeStoppedRuntime(
+    runtimeId: string,
+    token: string | null,
+    now: number,
+  ): void {
+    this.usage.observe(runtimeId, {
+      running: false,
+      at: this.billedThrough(runtimeId, now),
+    });
+    if (!this.usage.hasAnyOpen())
+      this.#facts.push({
+        kind: "reservation.release",
+        token,
+      });
+  }
+
   private async performIdleStop(runtimeId: string): Promise<void> {
     this.usage.ensure();
     const row = this.usage
@@ -806,15 +916,7 @@ export class FleetLifecycle {
     if (!this.sleepDue(runtimeId, now)) return;
     await this.destroyRuntime(row.backing, "Computer idle timeout");
     this.ports.backend.endedByIdleSleep(attachedBackendId(row.backing));
-    this.usage.observe(runtimeId, {
-      running: false,
-      at: this.billedThrough(runtimeId, now),
-    });
-    if (!this.usage.hasAnyOpen())
-      this.#facts.push({
-        kind: "reservation.release",
-        token,
-      });
+    this.closeStoppedRuntime(runtimeId, token, now);
   }
 
   /** Accept only an exit for the currently open runtime on its pinned backing. */
@@ -851,6 +953,8 @@ export class FleetLifecycle {
       if (exit?.code === "scratch_pool_full")
         return { state: "sleeping" as const, reason: poolFullReason };
     }
+    if (this.usage.stoppedByBump())
+      return { state: "sleeping" as const, reason: madeRoomReason };
     return { state: "sleeping" as const };
   }
 
@@ -1066,6 +1170,19 @@ export class FleetLifecycle {
     backing: HostedBacking,
     reason: string,
     save: "required" | "best-effort" = "required",
+  ): Promise<void> {
+    this.#destroying++;
+    try {
+      await this.performDestroy(backing, reason, save);
+    } finally {
+      this.#destroying--;
+    }
+  }
+
+  private async performDestroy(
+    backing: HostedBacking,
+    reason: string,
+    save: "required" | "best-effort",
   ): Promise<void> {
     // Never connect/sync a sleeping runtime merely to stop it again.
     const running =

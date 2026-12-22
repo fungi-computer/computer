@@ -1,5 +1,20 @@
 # @fungi.computer/computer
 
+## 0.26.2
+
+### Patch Changes
+
+- Changes since 0.26.1:
+
+  - fix(computer): save a bumped computer the way stop does
+  - fix(computer): save files before a bump stops a computer
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.49.0
+  - @fungi.computer/knapsack@0.6.0
+  - @fungi.computer/computer-contract@0.6.65
+
 ## 0.26.1
 
 ### Patch Changes

@@ -105,6 +105,40 @@ export async function proveCrashRecovery() {
       "saved idle sleep is not a crash",
     );
 
+    if (workers.runtime === "wrangler") {
+      // Somebody else's start needs the room: work written straight into the
+      // guest is saved first, and a save that comes too late stops nothing.
+      const kept = await state();
+      await control("raw", {
+        command: "printf unsaved-edit > /workspace/bumped.txt",
+      });
+      assert.deepEqual(await post("/host-container-bump", { lateStop: true }), {
+        outcome: "expired",
+        saves: 1,
+      });
+      assert.equal(
+        await bash(
+          "cat /workspace/bumped.txt; printf ' and more' >> /workspace/bumped.txt",
+        ),
+        "unsaved-edit",
+        "a kept Computer can write again",
+      );
+      assert.equal((await state()).runtimeId, kept.runtimeId);
+      await control("raw", {
+        command: "printf ' and a last edit' >> /workspace/bumped.txt",
+      });
+      assert.deepEqual(
+        await post("/host-container-bump", { lateStop: false }),
+        { outcome: "stopped", saves: 2 },
+      );
+      assert.equal((await json("/container-running")).running, false);
+      assert.equal(
+        await bash("cat /workspace/bumped.txt"),
+        "unsaved-edit and more and a last edit",
+      );
+      assert.notEqual((await state()).runtimeId, kept.runtimeId);
+    }
+
     // Kill then reconstruct the JS owner before the next use. The VM variant
     // uses this same maintained DO abort; its guest remains separately owned.
     const reconstructed = await state();
