@@ -1,3 +1,4 @@
+import { RuntimeRecovery } from "./runtime-recovery.js";
 import {
   withWorkspaceSaveDeadline,
   WorkspaceSaveTimedOutError,
@@ -908,6 +909,10 @@ class ContainerComputer extends ContainerComputerBase {
         }
         await workspace.pull(id, { flushOpenFiles: true });
         signal.throwIfAborted();
+        new RuntimeRecovery(this.state.storage).saved(
+          backing,
+          current.runtimeId,
+        );
         return writeBarrier;
       });
     } catch (cause) {
@@ -937,11 +942,16 @@ class ContainerComputer extends ContainerComputerBase {
     saves.add(input);
     this.#runtimeSaves.set(id, saves);
     try {
-      return await saveHostedRuntimeForBump(input, {
-        requireHostedRoute: () => this.requireHostedRoute(),
-        onBoxVmHost: (hostId) => this.onBoxVmHost(hostId),
-        syncRecycledWorkspace: (backing) => this.saveTerminalWorkspace(backing),
-      });
+      return await saveHostedRuntimeForBump(
+        input,
+        {
+          requireHostedRoute: () => this.requireHostedRoute(),
+          onBoxVmHost: (hostId) => this.onBoxVmHost(hostId),
+          syncRecycledWorkspace: (backing) =>
+            this.saveTerminalWorkspace(backing),
+        },
+        this.state.storage,
+      );
     } finally {
       saves.delete(input);
       if (saves.size === 0) this.#runtimeSaves.delete(id);
@@ -961,6 +971,7 @@ class ContainerComputer extends ContainerComputerBase {
       backing,
       () => this.computerSize(),
       (start) => {
+        new RuntimeRecovery(this.state.storage).started(start);
         this.#runtimeIds.set(attachedBackendId(backing), start.runtimeId);
         this.containerRuntimeStarted(start);
         this.hostedRuntimeStarted(start.backing);
@@ -1302,9 +1313,16 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     backendId = this.hostedRoute()?.id,
   ) {
     if (!backendId) return { runtimeId };
-    return (await this.unresponsiveRuntime(backendId)) === runtimeId
-      ? { runtimeId, unresponsive: true as const }
-      : { runtimeId };
+    const reason = new RuntimeRecovery(this.state.storage).reason(
+      backendId,
+      runtimeId,
+    );
+    const result =
+      (await this.unresponsiveRuntime(backendId)) === runtimeId
+        ? { runtimeId, unresponsive: true as const }
+        : { runtimeId };
+    if (reason !== undefined) return { ...result, reason };
+    return result;
   }
 
   private unresponsiveRuntime(backendId: string) {
@@ -1330,12 +1348,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     };
     assertAuthority();
     const route = this.hostedRoute();
-    if (
-      !route ||
-      !runtimeId ||
-      (await this.unresponsiveRuntime(route.id)) !== runtimeId
-    )
-      return false;
+    if (!route || !runtimeId) return false;
     const saveWorkspace = async (savingRuntimeId: string) => {
       let checkpoint: WorkspaceWriteBarrier;
       try {
@@ -1352,6 +1365,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         return {
           assertHeld() {
             try {
+              assertAuthority();
               checkpoint.assertHeld();
             } catch (cause) {
               throw new ComputerRestartSaveFailedError(cause);
@@ -1368,26 +1382,86 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     };
     const host =
       route.backing.kind === "platform-container"
-        ? this.getWorkspaceContainer({ saveWorkspace })
-        : this.onBoxVmHost(route.backing.hostId);
-    const current = await host.status();
-    if (!current.running || current.runtimeId !== runtimeId) return false;
-    // VM Restart has its own generation fence; the container host owns its
-    // save gate so cold retries and other callers cannot bypass it.
-    const checkpoint =
-      route.backing.kind === "on-box-vm"
-        ? await saveWorkspace(runtimeId)
-        : undefined;
-    try {
-      if (
-        !(await host.discardForRestart(runtimeId, () =>
-          checkpoint?.assertHeld(),
-        ))
-      )
-        return false;
+        ? {
+            kind: "container" as const,
+            value: this.getWorkspaceContainer({ saveWorkspace }),
+          }
+        : {
+            kind: "vm" as const,
+            value: this.onBoxVmHost(route.backing.hostId),
+          };
+    const current = await host.value.status();
+    if (
+      !current.running &&
+      (current.runtimeId === runtimeId ||
+        (route.backing.kind === "on-box-vm" && current.runtimeId === null))
+    ) {
+      // The guest is already gone. Start follows the ordinary recovery path;
+      // do not demand a save from a dead guest or discard a VM disk here.
+      assertAuthority();
       this.#processes.endedByRestart(route.id);
       await this.workspace().close();
       return true;
+    }
+    if (current.runtimeId !== runtimeId) return false;
+    if (
+      current.healthy &&
+      (await this.unresponsiveRuntime(route.id)) !== runtimeId
+    )
+      return false;
+    // VM Restart has its own generation fence; the container host owns its
+    // save gate so cold retries and other callers cannot bypass it.
+    const checkpoint =
+      route.backing.kind === "on-box-vm" && current.healthy
+        ? await saveWorkspace(runtimeId)
+        : undefined;
+    const recovery = new RuntimeRecovery(this.state.storage);
+    let stopped = false;
+    try {
+      assertAuthority();
+      // Record intent before the host can expose the stop to a concurrent wake.
+      // A refused fence rolls it back; no successful save is invented for cold guests.
+      if (host.kind === "vm")
+        recovery.recordStop(
+          route.backing,
+          runtimeId,
+          current.healthy ? "saved" : "never-healthy",
+          "owner restart",
+        );
+      const discarded =
+        host.kind === "vm"
+          ? await host.value.discardForRestart(
+              runtimeId,
+              () => {
+                assertAuthority();
+                checkpoint?.assertHeld();
+              },
+              !current.healthy,
+            )
+          : await host.value.discardForRestart(runtimeId);
+      if (!discarded) {
+        if (host.kind === "vm")
+          recovery.recordStop(
+            route.backing,
+            runtimeId,
+            "save-failed",
+            "owner restart",
+          );
+        return false;
+      }
+      stopped = true;
+      this.#processes.endedByRestart(route.id);
+      await this.workspace().close();
+      return true;
+    } catch (cause) {
+      if (host.kind === "vm" && !stopped)
+        recovery.recordStop(
+          route.backing,
+          runtimeId,
+          "save-failed",
+          "owner restart",
+        );
+      throw cause;
     } finally {
       checkpoint?.[Symbol.dispose]();
     }

@@ -1,5 +1,6 @@
 import type {
   IWorkspaceContainerAPI,
+  ContainerRuntimeInfo,
   WorkspaceRef,
 } from "@fungi.computer/cloudflare-computer/backends/container";
 import { z } from "zod";
@@ -211,6 +212,7 @@ export type OnBoxVmOperation =
   | "restart"
   | "healthy"
   | "discard"
+  | "discard-cold"
   | "destroy"
   | "intercept"
   | "inventory"
@@ -292,6 +294,20 @@ async function signedVmRequest(
     : { method, headers, body: bytes };
 }
 
+class VmColdRestartUnsupported extends Error {
+  readonly code = "computer_unresponsive";
+  constructor(
+    readonly runtimeId: string,
+    cause: unknown,
+  ) {
+    super(
+      "This Computer host needs an update before it can safely stop a Computer that has not started. Its files have been kept.",
+      { cause },
+    );
+    this.name = "VmColdRestartUnsupported";
+  }
+}
+
 /** One Durable Object's view of its microVM through the host service. */
 export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
   readonly #placement: OnBoxVmPlacement;
@@ -369,6 +385,7 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
   ) {
     if (this.#size === undefined)
       throw new Error("This on-box VM host was built without a Computer size");
+    const previous = operation === "start" ? await this.state() : null;
     const started = await this.#call(operation, vmStartSchema, {
       env,
       enableInternet,
@@ -376,7 +393,14 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
       size: this.#size(),
       ...restart,
     });
-    return { runtimeId: started.runtimeId };
+    const runtime: ContainerRuntimeInfo = { runtimeId: started.runtimeId };
+    if (
+      !previous?.running &&
+      previous?.exit &&
+      previous.runtimeId !== started.runtimeId
+    )
+      runtime.recoveredFrom = previous.exit;
+    return runtime;
   }
 
   /** Signed host-wide inventory; includes VMs outside this Hub's directory. */
@@ -384,7 +408,10 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     return this.#call("inventory", vmInventorySchema);
   }
 
-  start(env: Record<string, string>, enableInternet: boolean) {
+  start(
+    env: Record<string, string>,
+    enableInternet: boolean,
+  ): Promise<ContainerRuntimeInfo> {
     return this.#boot("start", env, enableInternet);
   }
 
@@ -422,10 +449,14 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     }
   }
 
-  async discardForRestart(runtimeId: string, beforeDiscard: () => void) {
+  async discardForRestart(
+    runtimeId: string,
+    beforeDiscard: () => void,
+    neverHealthy = false,
+  ) {
     try {
       await this.#call(
-        "discard",
+        neverHealthy ? "discard-cold" : "discard",
         z.strictObject({ ok: z.literal(true) }),
         {
           runtimeId,
@@ -434,6 +465,12 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
       );
       return true;
     } catch (cause) {
+      if (
+        neverHealthy &&
+        cause instanceof OnBoxVmUnavailableError &&
+        cause.status === 404
+      )
+        throw new VmColdRestartUnsupported(runtimeId, cause);
       if (
         cause instanceof OnBoxVmUnavailableError &&
         (cause.status === 409 || cause.status === 404)

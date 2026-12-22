@@ -4,6 +4,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
+import { URL } from "node:url";
 import {
   importSeamSigner,
   seamHeader,
@@ -398,4 +399,48 @@ test("Restart rechecks its file checkpoint after signing and before sending disc
     /checkpoint connection closed/,
   );
   assert.deepEqual(requests, []);
+});
+
+test("starting an exited VM preserves its named recovery cause and never asks to discard its disk", async (t) => {
+  const requests = [];
+  const exit = { reason: "VMM exited", exitedAt: 1234 };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push([new URL(url).pathname, init.method]);
+    return globalThis.Response.json(
+      init.method === "GET"
+        ? { running: false, runtimeId: null, exit }
+        : { runtimeId: "replacement" },
+    );
+  });
+  const sized = new OnBoxVmContainerHost(
+    { hostId: "hel1", origin: "https://box.example" },
+    env,
+    "a".repeat(64),
+    () => "small",
+  );
+  assert.deepEqual(await sized.start({}, false), {
+    runtimeId: "replacement",
+    recoveredFrom: exit,
+  });
+  assert.deepEqual(requests, [
+    [`/vms/${"a".repeat(64)}`, "GET"],
+    [`/vms/${"a".repeat(64)}/start`, "POST"],
+  ]);
+});
+
+test("a never-healthy owner Restart uses the host's cold-discard fence and never falls back", async (t) => {
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    paths.push(new URL(url).pathname);
+    return new globalThis.Response(null, { status: 404 });
+  });
+  await assert.rejects(
+    host.discardForRestart("first", () => undefined, true),
+    (cause) => {
+      assert.equal(cause.code, "computer_unresponsive");
+      assert.match(cause.message, /host needs an update/u);
+      return true;
+    },
+  );
+  assert.deepEqual(paths, [`/vms/${"a".repeat(64)}/discard-cold`]);
 });

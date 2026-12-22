@@ -17,14 +17,14 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
   readonly #host: IWorkspaceContainerAPI;
   readonly #backing: HostedBacking;
   readonly #size: () => ComputerSize;
-  readonly #started: (start: ContainerRuntimeStart) => void;
+  readonly #started: (start: ContainerRuntimeStart) => void | Promise<void>;
   readonly #environment: () => Readonly<Record<string, string>>;
 
   constructor(
     host: IWorkspaceContainerAPI,
     backing: HostedBacking,
     size: () => ComputerSize,
-    started: (start: ContainerRuntimeStart) => void,
+    started: (start: ContainerRuntimeStart) => void | Promise<void>,
     environment: () => Readonly<Record<string, string>> = () => ({}),
     private readonly reconnectOnly?: (
       action: "start" | "restart",
@@ -37,14 +37,17 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
     this.#environment = environment;
   }
 
-  async #report(boot: Promise<{ runtimeId: string }>) {
+  async #report(boot: ReturnType<IWorkspaceContainerAPI["start"]>) {
     const runtime = await boot;
-    this.#started({
+    let start: ContainerRuntimeStart = {
       runtimeId: runtime.runtimeId,
       backing: this.#backing,
       size: this.#size(),
       startedAt: Date.now(),
-    });
+    };
+    if (runtime.recoveredFrom)
+      start = { ...start, recoveredFrom: runtime.recoveredFrom };
+    await this.#started(start);
     return runtime;
   }
 

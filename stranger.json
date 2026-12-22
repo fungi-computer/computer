@@ -121,6 +121,8 @@
     "package/dist/process-inventory.js",
     "package/dist/pull-pending.d.ts",
     "package/dist/pull-pending.js",
+    "package/dist/runtime-recovery.d.ts",
+    "package/dist/runtime-recovery.js",
     "package/dist/services-apply.d.ts",
     "package/dist/services-apply.js",
     "package/dist/services-tools.d.ts",

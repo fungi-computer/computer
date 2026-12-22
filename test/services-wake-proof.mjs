@@ -9,7 +9,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { proofWorkers } from "./proof-worker.mjs";
 import { proofClient, proofFailure } from "./proof-client.mjs";
 
+import { proveCrashRecovery } from "./crash-recovery-proof.mjs";
 const workers = await proofWorkers("computer-services-wake-proof");
+if (workers.runtime === "wrangler")
+  await import("./platform-monitor-observation.mjs");
+await proveCrashRecovery();
 let worker;
 const { call, json } = proofClient(() => worker);
 const post = (path, body) =>
@@ -25,6 +29,10 @@ const answer = async () => {
     command: `node -e 'fetch("http://127.0.0.1:3000").then(r=>r.text()).then(t=>process.stdout.write(t)).catch(()=>process.stdout.write("none"))'`,
     timeoutMs: 20_000,
   });
+  // No stdout from a failed guest command is not an HTTP response from the
+  // service. Keep the exact body assertion and surface the real command cause.
+  assert.equal(output.status, "completed", output.stderr);
+  assert.equal(output.exitCode, 0, output.stderr);
   return output.stdout === "none" ? null : output.stdout;
 };
 const status = async (name) =>

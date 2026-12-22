@@ -6,6 +6,8 @@ export {
   computerProvenanceSchema,
   computerGrantSchema,
   computerStateSchema,
+  computerStateForReader,
+  computerStateReadQuery,
   computerFactSchema,
   computerBackendViewSchema,
   localBackendAttachSchema,

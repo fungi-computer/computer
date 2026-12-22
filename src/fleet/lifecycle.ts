@@ -1,3 +1,4 @@
+import { RuntimeRecovery } from "../runtime-recovery.js";
 import type { OnBoxVmExitEvent } from "../on-box-vm.js";
 import * as Data from "effect/Data";
 import {
@@ -152,6 +153,7 @@ export async function saveAndStopForBump(
     FleetLifecyclePorts["backend"],
     "requireHostedRoute" | "onBoxVmHost" | "syncRecycledWorkspace"
   >,
+  storage: WatchdogSqliteOwner,
 ): Promise<SaveAndStopForBumpResult> {
   const input = saveAndStopForBumpSchema.parse(raw);
   if (Date.now() >= input.deadlineAt) return "expired";
@@ -169,7 +171,14 @@ export async function saveAndStopForBump(
   if (!after.running || after.runtimeId !== input.runtimeId)
     return "superseded";
   if (Date.now() >= input.deadlineAt) return "expired";
-  await host.destroy();
+  const recovery = new RuntimeRecovery(storage);
+  recovery.recordStop(backing, input.runtimeId, "saved", "destroyed");
+  try {
+    await host.destroy();
+  } catch (cause) {
+    recovery.recordStop(backing, input.runtimeId, "save-failed", "destroyed");
+    throw cause;
+  }
   return "stopped";
 }
 
@@ -1063,6 +1072,8 @@ export class FleetLifecycle {
       backing.kind === "on-box-vm"
         ? (await this.ports.backend.onBoxVmHost(backing.hostId).state()).running
         : this.ports.backend.state.container?.running === true;
+    let saved = false;
+    let stoppingRuntimeId: string | undefined;
     if (running) {
       const runtimeId = this.usage
         .open()
@@ -1070,14 +1081,17 @@ export class FleetLifecycle {
           (row) =>
             attachedBackendId(row.backing) === attachedBackendId(backing),
         )?.runtimeId;
+      stoppingRuntimeId = runtimeId;
       if (save === "required") {
         try {
           await this.ports.backend.syncRecycledWorkspace(backing, runtimeId);
+          saved = true;
         } catch (cause) {
           throw new ComputerSaveFailedError(cause);
         }
       } else {
         const result = await this.saveBeforeEnforcementStop(backing, runtimeId);
+        saved = result.saved;
         if (!result.saved)
           this.diagnostic(
             "computer_enforcement_save_lost",
@@ -1086,11 +1100,30 @@ export class FleetLifecycle {
           );
       }
     }
-    if (backing.kind === "on-box-vm") {
-      await this.ports.backend.onBoxVmHost(backing.hostId).destroy();
-      return;
+    const recovery = new RuntimeRecovery(this.ports.storage);
+    const exitReason = backing.kind === "on-box-vm" ? "destroyed" : reason;
+    if (running)
+      recovery.recordStop(
+        backing,
+        stoppingRuntimeId,
+        saved ? "saved" : "save-failed",
+        exitReason,
+      );
+    try {
+      if (backing.kind === "on-box-vm") {
+        await this.ports.backend.onBoxVmHost(backing.hostId).destroy();
+        return;
+      }
+      if (this.ports.backend.state.container !== undefined)
+        await this.ports.backend.state.container.destroy(new Error(reason));
+    } catch (cause) {
+      recovery.recordStop(
+        backing,
+        stoppingRuntimeId,
+        "save-failed",
+        exitReason,
+      );
+      throw cause;
     }
-    if (this.ports.backend.state.container !== undefined)
-      await this.ports.backend.state.container.destroy(new Error(reason));
   }
 }

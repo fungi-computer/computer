@@ -107,11 +107,22 @@ or Restart refuses until it can confirm the flush, without a destructive
 fallback. Upgrade the daemon before relying on its new checkpoint operation. The
 container owner also gates cold-launch retries on a verified save. With no save
 port, or when saving fails, it keeps the attached generation instead of
-destroying it. An unexpected exit retains its durable identity and refuses
-automatic replacement, including after object reconstruction. A guest that has
-already exited cannot be flushed; this preserves its remaining attached data,
-not bytes already lost in the crash. Restart holds new guest writes from the
-checkpoint through teardown.
+destroying it. A confirmed exit is different: the guest can no longer save, so
+the next use starts a fresh runtime from files already synchronized to the
+Workspace, including after object reconstruction or a failed launch. Its named
+exit and possible loss of unsynchronized writes are retained in Computer state
+and shown in Computers Settings, deduped for that runtime while the page is
+open. Owner Restart also works after an exit. A start command that fails while
+the guest remains running still preserves that guest until the owner confirms
+Restart. Once healthy, a guest requires a verified save before teardown. Restart
+holds new guest writes from the checkpoint through teardown.
+
+The current on-box VM uses a read-only root image and scratch inside its jail;
+the VMM exit cleanup removes that scratch disk. Its next start already boots
+from files already synchronized to the Workspace and now reports the same named
+recovery warning. The Worker never requests disk discard to restart an already
+exited VM. This does not promise that guest writes absent from the last
+Workspace save survive a crash.
 
 Restart allows 30 seconds for its shared Workspace save. Expiry returns
 `save_failed` with “Restart cancelled: saving files timed out after 30s”,
@@ -402,3 +413,11 @@ MIT. See [`LICENSE`](LICENSE).
 ## Examples
 
 The [Quick start](#quick-start) above is the maintained example.
+
+A successful saved sleep or Stop produces no crash warning on wake. Failed
+best-effort enforcement saves still warn. The owner may confirm Restart for a
+generation that never became healthy; it has not received Workspace files.
+Ordinary use tells the owner to Restart instead of recycling that generation. A
+once-healthy guest continues to require a verified save before deliberate
+teardown, including when its daemon stops answering. A disconnected monitor
+alone cannot authorize destroying a platform-reported running guest.

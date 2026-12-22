@@ -175,6 +175,8 @@ export type ContainerRuntimeStart = Readonly<{
   backing: HostedBacking;
   size: ComputerSize;
   startedAt: number;
+  /** Exit facts stay usable by Node clients without Worker ambient types. */
+  recoveredFrom?: Readonly<{ reason: string; exitedAt: number }>;
 }>;
 
 export {

@@ -1,5 +1,22 @@
 # @fungi.computer/computer
 
+## 0.26.1
+
+### Patch Changes
+
+- Changes since 0.26.0:
+
+  - fix(computer): require confirmed restart to discard startup writes
+  - fix(computer): record safe stops and retain sdk failure causes
+  - fix(computer): describe plain recovery states in the generated api
+  - fix(computer): keep recovery details optional in the published api
+  - fix(computer): honor the reviewed crash recovery lifecycle
+  - fix(computer): keep recovery facts host neutral
+  - fix(computer): restore wake after an exited runtime
+
+- Updated dependencies
+  - @fungi.computer/agar@0.48.1
+
 ## 0.26.0
 
 ### Minor Changes

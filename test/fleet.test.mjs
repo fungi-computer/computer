@@ -1,3 +1,4 @@
+import { RuntimeRecovery } from "../dist/runtime-recovery.js";
 /* global Response, TransformStream */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -981,7 +982,11 @@ function idleFleet(
   const backing = vm
     ? { kind: "on-box-vm", hostId: "host-one" }
     : { kind: "platform-container" };
-  const runtime = { running: true, runtimeId: "runtime-one", exit: null };
+  const runtime = {
+    running: true,
+    runtimeId: "runtime-one",
+    exit: null,
+  };
   const destroyed = [];
   const slept = [];
   const saved = [];
@@ -1637,6 +1642,9 @@ test("the owner sees the pool-full cause while the Computer sleeps, and a new ru
 
 test("bump execution preserves the last edit and refuses expired or superseded work", async (t) => {
   const { saveAndStopForBump } = await import("../dist/fleet/lifecycle.js");
+  const database = new DatabaseSync(":memory:");
+  t.after(() => database.close());
+  const storage = fromNodeSqlite(database);
   for (const scenario of [
     "saved",
     "wrong-host",
@@ -1684,11 +1692,11 @@ test("bump execution preserves the last edit and refuses expired or superseded w
       try {
         if (scenario === "save-failed") {
           await assert.rejects(
-            saveAndStopForBump(input, backend),
+            saveAndStopForBump(input, backend, storage),
             /Workspace unavailable/,
           );
         } else {
-          const result = await saveAndStopForBump(input, backend);
+          const result = await saveAndStopForBump(input, backend, storage);
           assert.equal(
             result,
             scenario === "saved"
@@ -1750,19 +1758,25 @@ test("a timed-out bump save cannot boot the victim again when Workspace reconnec
   // A reconstructed owner can reconnect to the live victim without starting it.
   assert.deepEqual(await metered.start({}, false), { runtimeId: "victim" });
   await assert.rejects(metered.restart({}, false), /cannot restart/);
-  const save = saveAndStopForBump(input, {
-    requireHostedRoute: () => ({
-      id: "hosted",
-      backing: { kind: "on-box-vm", hostId: "host-one" },
-    }),
-    onBoxVmHost: () => host,
-    syncRecycledWorkspace: async () => {
-      waiting.resolve();
-      await resume.promise;
-      // The maintained Workspace reconnects through this start seam on transport loss.
-      await metered.start({}, false);
+  const database = new DatabaseSync(":memory:");
+  t.after(() => database.close());
+  const save = saveAndStopForBump(
+    input,
+    {
+      requireHostedRoute: () => ({
+        id: "hosted",
+        backing: { kind: "on-box-vm", hostId: "host-one" },
+      }),
+      onBoxVmHost: () => host,
+      syncRecycledWorkspace: async () => {
+        waiting.resolve();
+        await resume.promise;
+        // The maintained Workspace reconnects through this start seam on transport loss.
+        await metered.start({}, false);
+      },
     },
-  });
+    fromNodeSqlite(database),
+  );
   await waiting.promise;
   now = input.deadlineAt;
   await host.destroy();
@@ -1902,4 +1916,249 @@ for (const vm of [false, true]) {
       }
     });
   }
+}
+
+test("a recovered runtime carries its exit cause and waits for durable notice recording before use", async () => {
+  const { MeteredContainerHost } =
+    await import("../dist/metered-container-host.js");
+  const recoveredFrom = {
+    reason: "container exited with code 137",
+    exitedAt: 1234,
+  };
+  const recording = Promise.withResolvers();
+  let received;
+  let ready = false;
+  const metered = new MeteredContainerHost(
+    { start: async () => ({ runtimeId: "replacement", recoveredFrom }) },
+    { kind: "platform-container" },
+    () => "default",
+    async (start) => {
+      received = start;
+      await recording.promise;
+    },
+  );
+  const started = metered.start({}, false).then(() => {
+    ready = true;
+  });
+  try {
+    await setImmediate();
+    assert.deepEqual(received.recoveredFrom, recoveredFrom);
+    assert.equal(
+      ready,
+      false,
+      "the recovery cause must be durable before the caller can use the replacement",
+    );
+  } finally {
+    recording.resolve();
+    await started;
+  }
+});
+
+for (const backing of [
+  { kind: "platform-container" },
+  { kind: "on-box-vm", hostId: "lab" },
+]) {
+  for (const saved of [true, false]) {
+    test(`${backing.kind} ${saved ? "saved" : "failed-save"} planned stop has accurate recovery copy after reconstruction`, () => {
+      const db = new DatabaseSync(":memory:");
+      try {
+        const storage = fromNodeSqlite(db);
+        const first = {
+          runtimeId: "first",
+          backing,
+          size: "small",
+          startedAt: 1,
+        };
+        new RuntimeRecovery(storage).started(first);
+        if (saved) new RuntimeRecovery(storage).saved(backing, "first");
+        new RuntimeRecovery(storage).recordStop(
+          backing,
+          "first",
+          saved ? "saved" : "save-failed",
+          backing.kind === "on-box-vm" ? "destroyed" : "Computer idle timeout",
+        );
+        const recovered = {
+          ...first,
+          runtimeId: "second",
+          recoveredFrom: {
+            reason:
+              backing.kind === "platform-container"
+                ? "Computer idle timeout"
+                : "destroyed",
+            exitedAt: 2,
+          },
+        };
+        new RuntimeRecovery(storage).started(recovered);
+        const id =
+          backing.kind === "platform-container" ? "container" : "vm-lab";
+        const reason = new RuntimeRecovery(storage).reason(id, "second");
+        if (saved) assert.equal(reason, undefined);
+        else
+          assert.match(
+            reason,
+            /before its files could be saved.*Unsaved writes may be lost/su,
+          );
+        new RuntimeRecovery(storage).started(recovered);
+        assert.equal(new RuntimeRecovery(storage).reason(id, "second"), reason);
+        assert.equal(
+          new RuntimeRecovery(storage).reason(id, "first"),
+          undefined,
+        );
+      } finally {
+        db.close();
+      }
+    });
+  }
+}
+
+test("recovery omits host paths and never promises an atomic saved snapshot", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const recovery = new RuntimeRecovery(fromNodeSqlite(db));
+    const start = {
+      runtimeId: "first",
+      backing: { kind: "platform-container" },
+      size: "small",
+      startedAt: 1,
+    };
+    recovery.started(start);
+    recovery.started({
+      ...start,
+      runtimeId: "second",
+      recoveredFrom: {
+        reason: "start failed: /srv/private/guests/bad-image.ext4",
+        exitedAt: 2,
+      },
+    });
+    const reason = recovery.reason("container", "second");
+    assert.match(reason, /^The Computer could not start\./u);
+    assert.match(reason, /already synchronized/u);
+    assert.doesNotMatch(reason, /\/srv|private|ext4|last saved/u);
+    recovery.recordStop(
+      start.backing,
+      "first",
+      "saved",
+      "Computer stopped by its owner",
+    );
+    recovery.started({
+      ...start,
+      runtimeId: "third",
+      recoveredFrom: {
+        reason: "Container exited with unexpected exit code: 137",
+        exitedAt: 3,
+      },
+    });
+    assert.match(
+      recovery.reason("container", "third"),
+      /^The Computer was killed\./u,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("a failed cold launch after a saved Stop retains its own named recovery", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const recovery = new RuntimeRecovery(fromNodeSqlite(db));
+    const first = {
+      runtimeId: "before-stop",
+      backing: { kind: "platform-container" },
+      size: "small",
+      startedAt: 1,
+    };
+    recovery.started(first);
+    recovery.saved(first.backing, first.runtimeId);
+    recovery.recordStop(
+      first.backing,
+      first.runtimeId,
+      "saved",
+      "Computer stopped by its owner",
+    );
+    // The failed launch never returns a start receipt. Its exit is the next
+    // successful start's recovery basis, rather than the earlier planned stop.
+    recovery.started({
+      ...first,
+      runtimeId: "after-failed-launch",
+      recoveredFrom: {
+        reason: "Launch failed: platform refused start",
+        exitedAt: 3,
+      },
+    });
+    assert.match(
+      recovery.reason("container", "after-failed-launch"),
+      /^The Computer could not start\./u,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("a saved VM bump records its planned stop before the next wake", async () => {
+  const { saveAndStopForBump } = await import("../dist/fleet/lifecycle.js");
+  const database = new DatabaseSync(":memory:");
+  try {
+    const storage = fromNodeSqlite(database);
+    const recovery = new RuntimeRecovery(storage);
+    const backing = { kind: "on-box-vm", hostId: "box" };
+    recovery.started({
+      runtimeId: "victim",
+      backing,
+      size: "default",
+      startedAt: 1,
+    });
+    let running = true;
+    const stopped = await saveAndStopForBump(
+      { hostId: "box", runtimeId: "victim", deadlineAt: Date.now() + 60_000 },
+      {
+        requireHostedRoute: () => ({ id: "vm-box", backing }),
+        onBoxVmHost: () => ({
+          state: async () => ({
+            running,
+            runtimeId: running ? "victim" : null,
+          }),
+          destroy: async () => {
+            running = false;
+          },
+        }),
+        syncRecycledWorkspace: async () => {
+          recovery.saved(backing, "victim");
+        },
+      },
+      storage,
+    );
+    assert.equal(stopped, "stopped");
+    recovery.started({
+      runtimeId: "replacement",
+      backing,
+      size: "default",
+      startedAt: 2,
+      recoveredFrom: { reason: "destroyed", exitedAt: 2 },
+    });
+    assert.equal(recovery.reason("vm-box", "replacement"), undefined);
+  } finally {
+    database.close();
+  }
+});
+
+for (const outcome of ["saved", "never-healthy"]) {
+  test(`legacy VM ${outcome} Restart records a safe stop before any new-version start receipt`, () => {
+    const database = new DatabaseSync(":memory:");
+    try {
+      const recovery = new RuntimeRecovery(fromNodeSqlite(database));
+      const backing = { kind: "on-box-vm", hostId: "legacy" };
+      if (outcome === "saved") recovery.saved(backing, "legacy-runtime");
+      recovery.recordStop(backing, "legacy-runtime", outcome, "owner restart");
+      recovery.started({
+        runtimeId: "replacement",
+        backing,
+        size: "default",
+        startedAt: 2,
+        recoveredFrom: { reason: "owner restart", exitedAt: 2 },
+      });
+      assert.equal(recovery.reason("vm-legacy", "replacement"), undefined);
+    } finally {
+      database.close();
+    }
+  });
 }

@@ -1,3 +1,4 @@
+import { guestDaemonSignalSource } from "./guest-daemon-signal.js";
 import { z } from "zod";
 import { computerCreateEnvironmentSchema } from "../src/create-environment.js";
 import * as Effect from "effect/Effect";
@@ -44,6 +45,8 @@ import {
   type ProcessRuntime,
 } from "../src/process-inventory.js";
 
+import { CloudflareContainerBackend } from "@fungi.computer/cloudflare-computer/backends/container";
+import type { ContainerRuntimeStart } from "../src/computer-backends.js";
 import { FleetLifecycle } from "../src/fleet/lifecycle.js";
 
 export { WorkspaceProxy, WorkspaceServiceProxy };
@@ -94,6 +97,19 @@ export class ComputerDO extends NativeComputerDO {
   #pendingProcess: Promise<void> | undefined;
   #pendingExec: Promise<void> | undefined;
   #pendingKill: Promise<void> | undefined;
+  readonly #recoveryStarts = new Set<string>();
+  protected override containerRuntimeStarted(
+    start: ContainerRuntimeStart,
+  ): void {
+    this.#recoveryStarts.add(start.runtimeId);
+  }
+  #monitorObservation:
+    | {
+        state: "pending" | "resolved" | "rejected";
+        running: boolean;
+        reason?: string;
+      }
+    | undefined;
   #killSettled = false;
   #killRejected = false;
   #killSignalled: boolean | null = null;
@@ -909,7 +925,11 @@ export class ComputerDO extends NativeComputerDO {
         ),
       );
     }
-    if (url.pathname === "/test-container-stop" && request.method === "POST") {
+    if (
+      (url.pathname === "/test-container-stop" ||
+        url.pathname === "/test-container-idle") &&
+      request.method === "POST"
+    ) {
       // Exercise the real fleet stop and native Workspace against the proof guest.
       const fleet: FleetLifecycle = new FleetLifecycle({
         storage: this.state.storage,
@@ -918,7 +938,20 @@ export class ComputerDO extends NativeComputerDO {
         runtimeWatchMs: undefined,
         backend: {
           state: this.state,
-          onBoxVmHost: (hostId) => this.onBoxVmHost(hostId),
+          onBoxVmHost: (hostId) => {
+            const host = this.onBoxVmHost(hostId);
+            return {
+              state: () => host.state(),
+              destroy: () => host.destroy(),
+              inventory: async () =>
+                (await host.inventory()).map((entry) =>
+                  url.pathname === "/test-container-idle" &&
+                  entry.id === this.state.id.toString()
+                    ? { ...entry, lastActive: Date.now() - 7_200_000 }
+                    : entry,
+                ),
+            };
+          },
           hostedContainerHost: (backing) => this.hostedContainerHost(backing),
           readyWorkspace: () => this.readyWorkspace(),
           workspace: () => this.workspace(),
@@ -936,6 +969,28 @@ export class ComputerDO extends NativeComputerDO {
           vmQueuePosition: () => Promise.resolve(null),
         },
       });
+      if (url.pathname === "/test-container-idle") {
+        const route = this.requireHostedRoute();
+        // Only fixture activity time is aged; save, disk and teardown stay real.
+        const runtime = await this.hostedContainerHost(route.backing).status();
+        if (!runtime.runtimeId) throw new Error("Idle proof has no runtime");
+        fleet.usage.started({
+          runtimeId: runtime.runtimeId,
+          backing: route.backing,
+          size: this.computerSize(),
+          startedAt: Date.now() - 7200000,
+        });
+        this.state.storage.sql.exec(
+          "UPDATE hub_computer_runtime_activity SET last_activity_at=? WHERE runtime_id=?",
+          Date.now() - 7200000,
+          runtime.runtimeId,
+        );
+        await fleet.stopIdleRuntime(runtime.runtimeId);
+        return Response.json({
+          running: (await this.hostedContainerHost(route.backing).status())
+            .running,
+        });
+      }
       return Response.json(await fleet.stopHostedComputer());
     }
     // Declared-services proofs end a runtime to prove the next wake.
@@ -1046,6 +1101,277 @@ export class ComputerDO extends NativeComputerDO {
         );
       }
       return Response.json({ ok: true });
+    }
+    if (url.pathname === "/test-recovery-starts")
+      return Response.json({ starts: [...this.#recoveryStarts] });
+    if (url.pathname === "/test-recovery-state") {
+      const route = this.requireHostedRoute();
+      const host = this.hostedContainerHost(route.backing);
+      return Response.json({
+        state: (await host.status()).running ? "running" : "sleeping",
+        ...(await this.hostedRuntimeState()),
+      });
+    }
+    if (
+      url.pathname === "/test-recovery-control" &&
+      request.method === "POST"
+    ) {
+      const input = z
+        .discriminatedUnion("action", [
+          z.object({ action: z.literal("raw"), command: z.string() }),
+          z.object({ action: z.literal("restart"), runtimeId: z.string() }),
+          z.object({
+            action: z.enum([
+              "kill",
+              "legacy-record",
+              "save",
+              "kill-during-save",
+              "kill-during-start",
+              "cold-daemon",
+            ]),
+          }),
+        ])
+        .parse(await request.json());
+      const route = this.requireHostedRoute();
+      const host = this.hostedContainerHost(route.backing);
+      const kill = async () => {
+        if (route.backing.kind === "on-box-vm")
+          await this.onBoxVmHost(route.backing.hostId).destroy();
+        else this.state.container?.signal(9);
+      };
+      if (input.action === "raw") {
+        // Observe the actual write before command exit/post-command pull. This
+        // models terminal edits absent from the durable Workspace at a crash.
+        const handle = await this.workspace().runtime.exec(
+          `${input.command}; printf '\n__guest_write_ready__\n'; exec sleep 600`,
+          { backend: route.id, encoding: "utf8", timeoutMs: 20000 },
+        );
+        const reader = handle.getReader();
+        let receipt = "";
+        try {
+          for (;;) {
+            const event = await reader.read();
+            if (event.done)
+              throw new Error("Guest write ended before its receipt");
+            if (event.value.name === "stdout") {
+              receipt = (receipt + event.value.value).slice(-80);
+              if (receipt.includes("__guest_write_ready__"))
+                return Response.json({ written: true });
+            }
+          }
+        } finally {
+          reader.releaseLock();
+          // Detach output, preserving the guest process and avoiding post-pull.
+          handle[Symbol.dispose]();
+        }
+      }
+      if (input.action === "restart") {
+        const computerId = this.computerName();
+        if (computerId === undefined)
+          throw new Error("Proof Computer has no name");
+        const discarded = await this.discardHostedRuntime(
+          {
+            computerId,
+            actions: new Set(["start", "stop"]),
+            expiresAt: Date.now() + 60000,
+            provenance: { actor: "proof-owner" },
+          },
+          input.runtimeId,
+        );
+        if (!discarded) return Response.json({ error: "runtime_changed" });
+        await this.workspace().push(route.id);
+        return Response.json({ ok: true });
+      }
+      if (input.action === "kill") {
+        await kill();
+        return Response.json({ ok: true });
+      }
+      if (input.action === "legacy-record") {
+        if (route.backing.kind !== "platform-container")
+          throw new Error("Stored container record proof requires a container");
+        const old = z
+          .object({
+            id: z.string(),
+            healthy: z.boolean(),
+            exit: z.object({ reason: z.string(), exitedAt: z.number() }),
+          })
+          .parse(
+            await this.state.storage.get("computer:container-runtime-identity"),
+          );
+        await this.state.storage.put(
+          "computer:container-runtime-identity",
+          old,
+        );
+        return Response.json({ ok: true, keys: Object.keys(old).sort() });
+      }
+      if (input.action === "kill-during-start") {
+        await this.workspace().close();
+        await host.start({}, false);
+        await kill();
+        return Response.json({ ok: true });
+      }
+      if (input.action === "cold-daemon") {
+        if (!this.state.container)
+          throw new Error("Cold entrypoint proof requires a container");
+        await this.workspace().close();
+        this.state.container.start({
+          entrypoint: ["/bin/sleep", "600"],
+          enableInternet: false,
+        });
+        await this.state.storage.put("computer:container-runtime-identity", {
+          id: "cold-daemon-proof",
+          healthy: false,
+        });
+        // The sleep entrypoint bypasses computer-start.sh, which creates this
+        // directory before the real guest writes anything during startup.
+        const writing = await this.state.container.exec([
+          "/bin/sh",
+          "-c",
+          "mkdir -p /workspace && printf 'written while starting' > /workspace/boot-draft",
+        ]);
+        const written = await writing.output();
+        if (written.exitCode !== 0)
+          throw new Error(
+            `Could not write the proof guest's startup file (${String(written.exitCode)}): ${new TextDecoder().decode(written.stderr).trim()}`,
+          );
+        const backend = new CloudflareContainerBackend({
+          container: () => ({
+            getWorkspaceContainer: () => this.getWorkspaceContainer(),
+          }),
+          workspace: { binding: "COMPUTER", id: this.state.id.toString() },
+          connectTimeoutMs: 200,
+          healthRetryInitialDelayMs: 10,
+        });
+        try {
+          await backend.connect();
+          throw new Error("Daemon unexpectedly answered");
+        } catch (cause) {
+          if (
+            !(cause instanceof Error) ||
+            !("code" in cause) ||
+            cause.code !== "computer_unresponsive"
+          )
+            throw cause;
+          // A backend's ordinary cold retry is not owner confirmation.
+          try {
+            await this.getWorkspaceContainer().restart(
+              {},
+              false,
+              "cold-daemon-proof",
+            );
+            throw new Error("Ordinary retry discarded a cold generation", {
+              cause,
+            });
+          } catch (refusal) {
+            if (
+              !(refusal instanceof Error) ||
+              !("code" in refusal) ||
+              refusal.code !== "computer_unresponsive"
+            )
+              throw refusal;
+          }
+          const reading = await this.state.container.exec([
+            "/bin/cat",
+            "/workspace/boot-draft",
+          ]);
+          const draft = await reading.output();
+          if (draft.exitCode !== 0)
+            throw new Error("Ordinary cold use lost its startup file", {
+              cause,
+            });
+          return Response.json({
+            startupDraft: new TextDecoder().decode(draft.stdout),
+            error: cause.code,
+            message: cause.message,
+            runtimeId: "cold-daemon-proof",
+          });
+        }
+      }
+      const current = await host.status();
+      if (!current.runtimeId)
+        throw new Error("Save proof requires a running generation");
+      if (input.action === "kill-during-save") {
+        const workspace = this.workspace();
+        const pull = workspace.pull.bind(workspace);
+        const checkpoint = { killedDuringSave: false };
+        workspace.pull = async (...args) => {
+          // Hold a real RPC outstanding in the real guest, rather than racing a
+          // tiny completed snapshot. The host exec bypasses Workspace sync.
+          if (this.state.container) {
+            const suspend = await this.state.container.exec([
+              "node",
+              "-e",
+              guestDaemonSignalSource(19),
+            ]);
+            if ((await suspend.output()).exitCode !== 0)
+              throw new Error("Could not suspend the proof guest daemon");
+          }
+          const pending = pull(...args);
+          await kill();
+          checkpoint.killedDuringSave = true;
+          return await pending;
+        };
+        try {
+          await this.saveTerminalWorkspace(route.backing, current.runtimeId);
+          return Response.json({ failed: false });
+        } catch (cause) {
+          if (checkpoint.killedDuringSave && !(await host.status()).running)
+            return Response.json({ failed: true });
+          throw cause;
+        } finally {
+          workspace.pull = pull;
+        }
+      }
+      await this.saveTerminalWorkspace(route.backing, current.runtimeId);
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === "/test-platform-monitor") {
+      const container = this.state.container;
+      if (!container)
+        return Response.json(
+          { error: "not a platform container" },
+          { status: 400 },
+        );
+      if (request.method === "POST") {
+        this.#monitorObservation = {
+          state: "pending",
+          running: container.running,
+        };
+        this.state.waitUntil(
+          container.monitor().then(
+            () => {
+              this.#monitorObservation = {
+                state: "resolved",
+                running: container.running,
+              };
+            },
+            (cause: unknown) => {
+              this.#monitorObservation = {
+                state: "rejected",
+                running: container.running,
+                reason: cause instanceof Error ? cause.message : String(cause),
+              };
+            },
+          ),
+        );
+      }
+      return Response.json({
+        running: container.running,
+        monitor: this.#monitorObservation ?? null,
+      });
+    }
+    if (url.pathname === "/test-platform-kill" && request.method === "POST") {
+      this.state.container?.signal(9);
+      return Response.json({ running: this.state.container?.running });
+    }
+    if (
+      url.pathname === "/test-platform-monitor-disconnect" &&
+      request.method === "POST"
+    ) {
+      await this.state.storage.sync();
+      this.state.abort(
+        "Computer proof drops its monitor connection without killing the guest",
+      );
     }
     if (url.pathname === "/test-container-running") {
       const hosted = this.hostedRoute();
@@ -1211,6 +1537,21 @@ export default {
       await assertCancelledReplace(computer);
       return Response.json(await computer.getCapabilities());
     }
+    if (
+      url.pathname.startsWith("/platform-") ||
+      url.pathname.startsWith("/recovery-")
+    ) {
+      // SAFETY: this is the proof Worker's named binding to its own test actor.
+      const stub = computer as ComputerRpc & {
+        fetch: (request: Request) => Promise<Response>;
+      };
+      return await stub.fetch(
+        new Request(
+          new URL(`/test-${url.pathname.slice(1)}`, request.url),
+          request,
+        ),
+      );
+    }
     if (url.pathname === "/container-running") {
       // SAFETY: `computer` is the test Worker's named DO binding stub; its fetch is the test-only route to its own proof actor.
       const stub = computer as ComputerRpc & {
@@ -1282,7 +1623,8 @@ export default {
     }
     if (
       url.pathname === "/host-container-destroy" ||
-      url.pathname === "/host-container-stop"
+      url.pathname === "/host-container-stop" ||
+      url.pathname === "/host-container-idle"
     ) {
       // SAFETY: the fixture's named DO binding reaches its test-only protected host seam.
       const stub = computer as ComputerRpc & {

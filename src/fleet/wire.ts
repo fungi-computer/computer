@@ -56,37 +56,55 @@ export const computerGrantSchema = z.strictObject({
 });
 export type ComputerGrant = z.output<typeof computerGrantSchema>;
 
-/** State visible without knowing which application hosts the Computer. */
+const runningStateSchema = z.strictObject({
+  state: z.literal("running"),
+  runtimeId: z.string().min(1).max(128),
+});
+const unresponsiveStateSchema = runningStateSchema.extend({
+  unresponsive: z.literal(true),
+});
+const plainStateSchema = z.strictObject({
+  state: z.enum(["running", "sleeping", "starting"]),
+});
+const failedStateSchema = z.strictObject({ state: z.literal("start_failed") });
+const stateReason = { reason: z.string().min(1).max(1_024) };
+
+/**
+ * State visible without knowing which application hosts the Computer.
+ * Separate plain/detail shapes keep outputs JSON-only and let the maintained
+ * OpenAPI generator describe both responses without requiring a reason.
+ */
 export const computerStateSchema = z.union([
-  z.strictObject({
-    state: z.literal("running"),
-    runtimeId: z.string().min(1).max(128),
-  }),
-  z.strictObject({
-    state: z.literal("running"),
-    runtimeId: z.string().min(1).max(128),
-    unresponsive: z.literal(true),
-  }),
-  z.strictObject({ state: z.enum(["running", "sleeping", "starting"]) }),
-  z.strictObject({
-    state: z.literal("sleeping"),
-    reason: z.string().min(1).max(1_024),
-  }),
-  // An owed start ended without running; start again. `reason` says why
-  // where the reader asked for it or decodes extra keys: released strict
-  // readers, and Hubs from before it, see `start_failed` alone. Two shapes,
-  // not an optional key, keep the state plain JSON.
-  z.strictObject({ state: z.literal("start_failed") }),
-  z.strictObject({
-    state: z.literal("start_failed"),
-    reason: z.string().min(1).max(1_024),
-  }),
+  runningStateSchema,
+  runningStateSchema.extend(stateReason),
+  unresponsiveStateSchema,
+  unresponsiveStateSchema.extend(stateReason),
+  plainStateSchema,
+  plainStateSchema.extend(stateReason),
+  // Released strict readers see start_failed alone; details are opt-in.
+  failedStateSchema,
+  failedStateSchema.extend(stateReason),
   z.strictObject({
     state: z.literal("queued"),
     position: z.number().int().positive(),
   }),
 ]);
 export type ComputerRuntimeState = z.output<typeof computerStateSchema>;
+
+/** HTTP readers opt in to runtime identity and recovery details explicitly. */
+export const computerStateReadQuery = z.object({
+  reason: z.literal("true").optional(),
+});
+
+/** Detailed state is opt-in because released clients decode plain state strictly. */
+export function computerStateForReader(
+  state: ComputerRuntimeState,
+  reason = false,
+): ComputerRuntimeState {
+  if (reason || state.state === "queued") return state;
+  if (state.state === "start_failed") return { state: "start_failed" };
+  return { state: state.state };
+}
 
 /** Hosted fallback order, with the same bound and identity law as the retained owner. */
 export const hostedBackingsSchema = z.lazy(() =>
