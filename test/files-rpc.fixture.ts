@@ -9,7 +9,7 @@ const missingPath = z.object({ code: z.literal("ENOENT") });
 
 /** Real SQLite Workspace and leased SDK stub; no execution backend is needed. */
 export class FilesRpcProof extends ComputerDO {
-  #guest: "absent" | "ahead" | "unreadable" = "absent";
+  #guest: "absent" | "ahead" | "unreadable" | "unanswered" = "absent";
 
   /** No backend, until a proof runs the stand-in container below. */
   protected override attachedBackends(): HostedBacking[] {
@@ -18,9 +18,12 @@ export class FilesRpcProof extends ComputerDO {
 
   /**
    * Stand in for a running container: `ahead` holds a file the Workspace has
-   * not pulled yet, `unreadable` fails its pull.
+   * not pulled yet, `unreadable` fails its pull, and `unanswered` cannot be
+   * asked whether it runs.
    */
-  runGuest(guest: "absent" | "ahead" | "unreadable"): Promise<void> {
+  runGuest(
+    guest: "absent" | "ahead" | "unreadable" | "unanswered",
+  ): Promise<void> {
     this.#guest = guest;
     return Promise.resolve();
   }
@@ -31,6 +34,8 @@ export class FilesRpcProof extends ComputerDO {
       : { id: "platform-container", backing };
   }
   protected override containerRunning(): Promise<boolean> {
+    if (this.#guest === "unanswered")
+      return Promise.reject(new Error("fixture host did not answer"));
     return Promise.resolve(this.#guest !== "absent");
   }
   protected override async readyWorkspace() {
@@ -53,6 +58,19 @@ export class FilesRpcProof extends ComputerDO {
       "CREATE TRIGGER proof_full BEFORE INSERT ON vfs_chunks BEGIN SELECT RAISE(ABORT, 'database or disk is full: SQLITE_FULL'); END",
     );
     return Promise.resolve();
+  }
+
+  /** One byte read as a resource host makes it, without its body. */
+  async readFacts(path: string, byteOffset: number) {
+    const { body, length, savedCopy } = await this.readFileAfterAcceptance(
+      { path, byteOffset },
+      () => undefined,
+    );
+    await body.cancel();
+    return { length, savedCopy };
+  }
+  statFacts(path: string) {
+    return this.statFileAfterAcceptance({ path }, () => undefined);
   }
 
   /** The revisions of the deletes recorded at and under `folder`. */
@@ -100,7 +118,12 @@ type FilesNamespace = Readonly<{
   ): ReturnType<ComputerNamespace["getByName"]> &
     Pick<
       FilesRpcProof,
-      "deleteRevisions" | "fillStorage" | "mountReadOnly" | "runGuest"
+      | "deleteRevisions"
+      | "fillStorage"
+      | "mountReadOnly"
+      | "readFacts"
+      | "runGuest"
+      | "statFacts"
     >;
 }>;
 
@@ -120,6 +143,64 @@ export default {
             .success,
         });
       }
+    }
+    if (path === "/unanswered") {
+      const quiet = env.FILES.getByName("files-rpc-unanswered");
+      using files = await getWorkspace(quiet);
+      const attempt = (run: Promise<unknown>) =>
+        run.then(
+          (value) => ({ ok: value }),
+          (error: unknown) => ({ refused: String(error) }),
+        );
+      const text = async (at: string) => {
+        const stream = await quiet.readFile({ path: at });
+        return await new Response(stream).text();
+      };
+      await files.fs.writeFile("/saved.txt", "saved");
+      await quiet.runGuest("unanswered");
+      const saved = await attempt(text("/saved.txt"));
+      const absent = await attempt(text("/never-saved.txt"));
+      const facts = await attempt(quiet.readFacts("/saved.txt", 0));
+      const pastEnd = await attempt(quiet.readFacts("/saved.txt", 6));
+      const stat = await attempt(quiet.statFacts("/saved.txt"));
+      const replace = await attempt(
+        quiet.replaceFileIfUnchanged({
+          path: "/saved.txt",
+          expectedContent: "saved",
+          content: "changed",
+        }),
+      );
+      const create = await attempt(
+        quiet.writeFile(
+          { path: "/created.txt", exclusive: true },
+          byteStream("created"),
+        ),
+      );
+      const write = await attempt(
+        quiet.writeFile({ path: "/written.txt" }, byteStream("written")),
+      );
+      const kept = await files.fs.readFile("/saved.txt", "utf8");
+      const created = await attempt(files.fs.stat("/created.txt"));
+      // The same Computer answering again: the read first pulls what it holds.
+      await files.fs.mkdir("/new");
+      await quiet.runGuest("ahead");
+      const answered = await attempt(text("/new/guest.txt"));
+      const answeredFacts = await attempt(quiet.readFacts("/saved.txt", 0));
+      await quiet.runGuest("absent");
+      return Response.json({
+        saved,
+        absent,
+        facts,
+        pastEnd,
+        stat,
+        answered,
+        answeredFacts,
+        replace,
+        create,
+        write,
+        kept,
+        created: "ok" in created,
+      });
     }
     if (path === "/search") {
       const files = createWorkspaceFilesPort(workspace, computer);

@@ -1,4 +1,5 @@
 import * as z from "zod";
+import type { AppSetup } from "@fungi.computer/agar";
 
 /**
  * A Computer is its SQLite Workspace. Execution backends are optional and
@@ -167,6 +168,23 @@ export function routeComputerBackend(
   return chosen === undefined
     ? { kind: "no_backend" }
     : { kind: "routed", id: attachedBackendId(chosen), backend: chosen };
+}
+
+/** Terminal uses a hosted PTY even when commands prefer an online Local runner. */
+export function computerRuntimeSetup(
+  backends: readonly AttachedBackend[],
+  online: (id: string) => boolean,
+): Pick<AppSetup, "terminal" | "terminalReason"> {
+  const terminal = routeComputerBackend(backends, online, { need: "hosted" });
+  if (terminal.kind === "routed") return { terminal: "ready" };
+  const commands = routeComputerBackend(backends, online, { need: "exec" });
+  if (commands.kind === "routed") return { terminal: "exec-only" };
+  return {
+    terminal: "missing",
+    terminalReason: backends.some((backend) => backend.kind === "local")
+      ? "The local command runner is not connected. Restart oyster try in your terminal."
+      : "No command runner is connected to this Computer.",
+  };
 }
 
 /** One container runtime a hosted backend started: the Computer-hours unit. */

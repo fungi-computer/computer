@@ -1,5 +1,22 @@
 # @fungi.computer/computer
 
+## 0.26.4
+
+### Patch Changes
+
+- Changes since 0.26.3:
+
+  - fix(computer): say when a read returned the last saved copy
+  - fix(computer): read saved files while the runtime cannot be asked
+  - fix(apps): recover computer setup and failed window opens
+  - fix(hub): carry computer runtime facts into apps
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.49.2
+  - @fungi.computer/knapsack@0.6.2
+  - @fungi.computer/computer-contract@0.6.67
+
 ## 0.26.3
 
 ### Patch Changes

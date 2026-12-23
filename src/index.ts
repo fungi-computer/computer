@@ -200,6 +200,7 @@ import {
   defaultComputerSize,
   describeAttachedBackend,
   routeComputerBackend,
+  computerRuntimeSetup,
   type AttachedBackend,
   type AttachedBackendView,
   type BackendNeed,
@@ -832,6 +833,13 @@ class ContainerComputer extends ContainerComputerBase {
         backend,
         this.localConnections.online(attachedBackendId(backend)),
       ),
+    );
+  }
+
+  /** Read live setup facts without starting a backend or reserving a slot. */
+  runtimeSetup(): ReturnType<typeof computerRuntimeSetup> {
+    return computerRuntimeSetup(this.attachedBackends(), (id) =>
+      this.localConnections.online(id),
     );
   }
 
@@ -2076,13 +2084,44 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       if (cause instanceof ComputerContainersPausedError) return;
       throw cause;
     }
+    await this.#syncHosted(direction, hosted.id);
+  }
+
+  /** One sync with a runtime known to run; a failure is logged, not thrown. */
+  async #syncHosted(direction: "push" | "pull", id: string): Promise<void> {
     try {
       const workspace = await this.readyWorkspace();
-      if (direction === "push") await workspace.push(hosted.id);
-      else await workspace.pull(hosted.id);
+      if (direction === "push") await workspace.push(id);
+      else await workspace.pull(id);
     } catch (cause) {
       console.error(`Computer Workspace ${direction} failed`, cause);
     }
+  }
+
+  /**
+   * Pull before a plain file read. A host that cannot say whether the runtime
+   * runs (its VM is booting, a dropped connection) does not take the saved
+   * files away: the failure is logged and returned, so the read can answer
+   * with the saved file and still refuse to call an unseen file absent. Never
+   * for a write, a save or a stop: they need the real answer.
+   */
+  async #pullForRead(): Promise<Error | null> {
+    const hosted = this.hostedRoute();
+    if (hosted === undefined) return null;
+    try {
+      if (!(await this.containerRunning(hosted.backing))) return null;
+    } catch (cause) {
+      if (cause instanceof ComputerContainersPausedError) return null;
+      const failure = cause instanceof Error ? cause : new Error(String(cause));
+      // The message is the vmd status call's own: no credential, no file bytes.
+      console.error(
+        `Computer runtime state is unknown before a file read: ${failure.message}`,
+        failure,
+      );
+      return failure;
+    }
+    await this.#syncHosted("pull", hosted.id);
+    return null;
   }
 
   /**
@@ -2220,10 +2259,13 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     return await this.#withBinaryFile(async () => {
       const workspace = await this.readyWorkspace();
       accept();
-      await this.#syncRunningHosted("pull");
-      const stat = await workspace.fs.stat(path);
+      const unknown = await this.#pullForRead();
+      const stat = await workspace.fs.stat(path).catch((cause: unknown) => {
+        throw unknown ?? cause;
+      });
       if (!stat.isFile) throw new Error("Computer path is not a file");
-      if (byteOffset > stat.size) throw new ComputerFileRangeError(stat.size);
+      if (byteOffset > stat.size)
+        throw unknown ?? new ComputerFileRangeError(stat.size);
       const size = Math.min(byteLength ?? stat.size, stat.size - byteOffset);
       if (size > maximumBytes) throw new ComputerFileTooLargeError();
       accept();
@@ -2261,6 +2303,8 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         offset: byteOffset,
         total: stat.size,
         length,
+        /** The runtime could not be asked, so it may hold newer bytes. */
+        savedCopy: unknown !== null,
         body: new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(bytes);

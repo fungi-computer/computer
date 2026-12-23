@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import console from "node:console";
+import { setTimeout as delay } from "node:timers/promises";
 import { proofWorkers } from "./proof-worker.mjs";
 
 const workers = await proofWorkers("files-rpc", {
@@ -14,6 +15,36 @@ try {
   assert.deepEqual(await missing.json(), { remoteCode: true });
   console.log(
     "PASS Workers RPC preserves the missing stat error's ENOENT code",
+  );
+  const unanswered = await (
+    await globalThis.fetch(`${worker.baseUrl}/unanswered`)
+  ).json();
+  assert.deepEqual(unanswered.saved, { ok: "saved" });
+  // Absence is only known once the runtime was asked: never "no such file".
+  assert.match(unanswered.absent.refused, /fixture host did not answer/);
+  assert.deepEqual(unanswered.facts, { ok: { length: 5, savedCopy: true } });
+  // The saved copy may be shorter than what runs there: not "past the end".
+  assert.match(unanswered.pastEnd.refused, /fixture host did not answer/);
+  assert.match(unanswered.stat.refused, /fixture host did not answer/);
+  assert.deepEqual(unanswered.answered, { ok: "from the guest" });
+  assert.deepEqual(unanswered.answeredFacts, {
+    ok: { length: 5, savedCopy: false },
+  });
+  assert.match(unanswered.replace.refused, /offline/);
+  assert.match(unanswered.create.refused, /offline/);
+  assert.match(unanswered.write.refused, /fixture host did not answer/);
+  assert.equal(unanswered.kept, "saved");
+  assert.equal(unanswered.created, false);
+  // The next time it happens, the log names the cause. Wrangler prints a
+  // Worker's log line a moment after the response.
+  const cause =
+    /runtime state is unknown before a file read: fixture host did not answer/u;
+  const loggedBy = Date.now() + 5_000;
+  while (!cause.test(worker.output.join("")) && Date.now() < loggedBy)
+    await delay(50);
+  assert.match(worker.output.join(""), cause);
+  console.log(
+    "PASS a runtime that cannot be asked leaves saved files readable, calls none absent, and lets no save, create or write pass as synced",
   );
   const search = await globalThis.fetch(`${worker.baseUrl}/search`);
   assert.equal(

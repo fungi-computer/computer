@@ -13,6 +13,7 @@ import {
   attachedBackendsSchema,
   describeAttachedBackend,
   routeComputerBackend,
+  computerRuntimeSetup,
 } from "../dist/computer-backends.js";
 
 test("the sizes people are offered state the resources each size gives", () => {
@@ -49,6 +50,40 @@ const online =
   (...ids) =>
   (id) =>
     ids.includes(id);
+
+test("runtime setup follows real command routing on Local and hosted backends", () => {
+  const connected = online(attachedBackendId(laptop));
+  assert.deepEqual(computerRuntimeSetup([laptop], connected), {
+    terminal: "exec-only",
+  });
+  // Commands prefer Local, but Terminal retains its hosted PTY route.
+  assert.deepEqual(computerRuntimeSetup([container, vm, laptop], connected), {
+    terminal: "ready",
+  });
+  assert.deepEqual(computerRuntimeSetup([laptop, vm], online()), {
+    terminal: "ready",
+  });
+  assert.deepEqual(computerRuntimeSetup([container], online()), {
+    terminal: "ready",
+  });
+  assert.deepEqual(computerRuntimeSetup([laptop], online()), {
+    terminal: "missing",
+    terminalReason:
+      "The local command runner is not connected. Restart oyster try in your terminal.",
+  });
+  assert.deepEqual(computerRuntimeSetup([], online()), {
+    terminal: "missing",
+    terminalReason: "No command runner is connected to this Computer.",
+  });
+});
+
+test("a disconnected Local runner keeps its terminal recovery step", () => {
+  assert.deepEqual(computerRuntimeSetup([laptop], online()), {
+    terminal: "missing",
+    terminalReason:
+      "The local command runner is not connected. Restart oyster try in your terminal.",
+  });
+});
 
 test("each attached backend has one stable Workspace id", () => {
   assert.deepEqual([container, vm, laptop].map(attachedBackendId), [
