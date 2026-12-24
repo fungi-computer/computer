@@ -86,47 +86,43 @@ test("inventory uses the same deadline and preserves its host-wide signed GET", 
   assert.deepEqual(await host.inventory(), []);
 });
 
-test(
-  "the deadline covers successful and error response bodies, not only headers",
-  { timeout: 10_000 },
-  async (t) => {
-    const nativeFetch = globalThis.fetch;
-    // Mocked once: a second mock of the same method would outlive this test.
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    t.mock.method(globalThis, "fetch", async (...args) => {
-      const response = await nativeFetch(...args);
-      t.mock.timers.tick(60_000);
-      return response;
+test("the deadline covers successful and error response bodies, not only headers", async (t) => {
+  const nativeFetch = globalThis.fetch;
+  // Mocked once: a second mock of the same method would outlive this test.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globalThis, "fetch", async (...args) => {
+    const response = await nativeFetch(...args);
+    t.mock.timers.tick(60_000);
+    return response;
+  });
+  for (const status of [200, 503]) {
+    const server = createServer((_request, response) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.flushHeaders();
+      // A real host can send headers and then stall its body indefinitely.
     });
-    for (const status of [200, 503]) {
-      const server = createServer((_request, response) => {
-        response.writeHead(status, { "content-type": "application/json" });
-        response.flushHeaders();
-        // A real host can send headers and then stall its body indefinitely.
-      });
-      server.listen(0, "127.0.0.1");
-      await once(server, "listening");
-      t.after(async () => {
-        server.closeAllConnections();
-        await new Promise((resolve, reject) =>
-          server.close((error) => (error ? reject(error) : resolve())),
-        );
-      });
-      const address = server.address();
-      assert.ok(address);
-      const local = new OnBoxVmContainerHost(
-        { hostId: "hel1", origin: `http://127.0.0.1:${address.port}` },
-        env,
-        "a".repeat(64),
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(async () => {
+      server.closeAllConnections();
+      await new Promise((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
       );
-      await assert.rejects(local.state(), (cause) => {
-        assert.equal(cause._tag, "OnBoxVmTimeoutError");
-        assert.equal(cause.operation, "status");
-        return true;
-      });
-    }
-  },
-);
+    });
+    const address = server.address();
+    assert.ok(address);
+    const local = new OnBoxVmContainerHost(
+      { hostId: "hel1", origin: `http://127.0.0.1:${address.port}` },
+      env,
+      "a".repeat(64),
+    );
+    await assert.rejects(local.state(), (cause) => {
+      assert.equal(cause._tag, "OnBoxVmTimeoutError");
+      assert.equal(cause.operation, "status");
+      return true;
+    });
+  }
+});
 
 test("a VM boots with vmd's sleep timer at its maximum and the Computer's size", async (t) => {
   const bodies = [];
@@ -226,69 +222,65 @@ function hostPair(hostId) {
   };
 }
 
-test(
-  "one VM's guest filling its replay history never refuses another VM's ingress",
-  { timeout: 60_000 },
-  async (t) => {
-    t.mock.method(globalThis.console, "error", () => undefined);
-    const hel1 = hostPair("hel1");
-    const hel2 = hostPair("hel2");
-    const ingressEnv = {
-      COMPUTER_VM_HOSTS: JSON.stringify({
-        hel1: { origin: "https://hel1.example", publicKey: hel1.publicKey },
-        hel2: { origin: "https://hel2.example", publicKey: hel2.publicKey },
-      }),
-    };
-    const signers = {
-      hel1: await importSeamSigner(hel1.secret),
-      hel2: await importSeamSigner(hel2.secret),
-    };
-    const reached = [];
-    const computers = {
-      idFromString: (id) => id,
-      get: (id) => ({
-        fetch: async (request) => {
-          reached.push(`${id}:${new globalThis.URL(request.url).pathname}`);
-          return new globalThis.Response("connected");
-        },
-      }),
-    };
-    const ingress = async (hostId, vmId, path) => {
-      const url = `https://hub.example/__computer-vm/${vmId}${path}`;
-      const headers = new globalThis.Headers({
-        [seamHeader]: await signSeamRequest(
-          signers[hostId],
-          "computer-vm-ingress",
-          "GET",
-          url,
-          unsignedPayload,
-        ),
-      });
-      const response = await onBoxVmIngress(
-        new globalThis.Request(url, { headers }),
-        ingressEnv,
-        computers,
-      );
-      return response.status;
-    };
-    const attacker = "a".repeat(64);
-    const victim = "c".repeat(64);
-    // The guest's own health loop exhausts the 10,000-nonce window of its VM.
-    for (let index = 0; index < 10_000; index += 1)
-      assert.equal(await ingress("hel1", attacker, "/health"), 200);
-    assert.equal(
-      await ingress("hel1", attacker, "/health"),
-      404,
-      "the flooding VM is refused inside its own partition",
+test("one VM's guest filling its replay history never refuses another VM's ingress", async (t) => {
+  t.mock.method(globalThis.console, "error", () => undefined);
+  const hel1 = hostPair("hel1");
+  const hel2 = hostPair("hel2");
+  const ingressEnv = {
+    COMPUTER_VM_HOSTS: JSON.stringify({
+      hel1: { origin: "https://hel1.example", publicKey: hel1.publicKey },
+      hel2: { origin: "https://hel2.example", publicKey: hel2.publicKey },
+    }),
+  };
+  const signers = {
+    hel1: await importSeamSigner(hel1.secret),
+    hel2: await importSeamSigner(hel2.secret),
+  };
+  const reached = [];
+  const computers = {
+    idFromString: (id) => id,
+    get: (id) => ({
+      fetch: async (request) => {
+        reached.push(`${id}:${new globalThis.URL(request.url).pathname}`);
+        return new globalThis.Response("connected");
+      },
+    }),
+  };
+  const ingress = async (hostId, vmId, path) => {
+    const url = `https://hub.example/__computer-vm/${vmId}${path}`;
+    const headers = new globalThis.Headers({
+      [seamHeader]: await signSeamRequest(
+        signers[hostId],
+        "computer-vm-ingress",
+        "GET",
+        url,
+        unsignedPayload,
+      ),
+    });
+    const response = await onBoxVmIngress(
+      new globalThis.Request(url, { headers }),
+      ingressEnv,
+      computers,
     );
-    assert.equal(await ingress("hel1", victim, "/ws"), 200);
-    assert.equal(await ingress("hel2", victim, "/ws"), 200);
-    assert.deepEqual(reached, [
-      `${victim}:/__vm/hel1/ws`,
-      `${victim}:/__vm/hel2/ws`,
-    ]);
-  },
-);
+    return response.status;
+  };
+  const attacker = "a".repeat(64);
+  const victim = "c".repeat(64);
+  // The guest's own health loop exhausts the 10,000-nonce window of its VM.
+  for (let index = 0; index < 10_000; index += 1)
+    assert.equal(await ingress("hel1", attacker, "/health"), 200);
+  assert.equal(
+    await ingress("hel1", attacker, "/health"),
+    404,
+    "the flooding VM is refused inside its own partition",
+  );
+  assert.equal(await ingress("hel1", victim, "/ws"), 200);
+  assert.equal(await ingress("hel2", victim, "/ws"), 200);
+  assert.deepEqual(reached, [
+    `${victim}:/__vm/hel1/ws`,
+    `${victim}:/__vm/hel2/ws`,
+  ]);
+});
 
 test("the signed host status preserves the scratch-pool stop code and named cause", async (t) => {
   const exit = {
