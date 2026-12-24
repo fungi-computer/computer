@@ -139,6 +139,98 @@ export async function proveCrashRecovery() {
       assert.notEqual((await state()).runtimeId, kept.runtimeId);
     }
 
+    if (workers.runtime === "wrangler") {
+      // A guest that can no longer answer cannot be saved: Restart keeps it and
+      // says when it last was. Only then may its owner give up what is unsaved.
+      await control("raw", {
+        command: "printf unsaved > /workspace/given-up.txt",
+      });
+      const { runtimeId } = await control("freeze");
+      const giveUp = { runtimeId, withoutSaving: true };
+      assert.deepEqual(await control("restart", giveUp), {
+        error: "runtime_changed",
+      });
+      const refused = await control("restart", { runtimeId });
+      assert.equal(refused.error, "save_failed");
+      assert.ok(
+        refused.lastSavedAt > Date.now() - 10 * 60_000 &&
+          refused.lastSavedAt < Date.now(),
+        JSON.stringify(refused),
+      );
+      assert.equal((await json("/container-running")).running, true);
+      assert.deepEqual(await control("restart", giveUp), { ok: true });
+      assert.equal(
+        await bash(
+          "cat /workspace/crash-saved.txt; test ! -e /workspace/given-up.txt",
+        ),
+        "saved",
+      );
+      assert.notEqual((await state()).runtimeId, runtimeId);
+      assert.equal(
+        (await state()).reason,
+        undefined,
+        "the owner chose this; it is not a crash",
+      );
+    }
+
+    if (workers.runtime === "wrangler") {
+      // A guest daemon that really runs out of memory saves what it can, fails
+      // the save, and stops only for an owner who gives up exactly the rest.
+      const big = "/workspace/too-big-for-memory.bin";
+      // Moved into place whole: a save that catches it half written would keep
+      // that part as the file's last saved version.
+      const writeBig = `head -c 700M /dev/zero > /tmp/big && mv /tmp/big ${big}`;
+      const { runtimeId } = await state();
+      await control("limit-memory", { headroomMiB: 160 });
+      await control("raw", {
+        command: `printf small > /workspace/small.txt; ${writeBig}`,
+      });
+      const failed = await post("/host-container-stop");
+      assert.equal(failed.error, "unsaved_files", JSON.stringify(failed));
+      assert.deepEqual(failed.unsavedFiles, {
+        paths: [big],
+        total: 1,
+        failed: 1,
+      });
+      assert.equal(failed.message.includes("too-big"), false);
+      await assert.rejects(control("save"));
+      assert.equal((await json("/container-running")).running, true);
+      assert.deepEqual((await state()).unsavedFiles, failed.unsavedFiles);
+      assert.deepEqual(
+        await post("/host-container-stop", {
+          runtimeId,
+          losingFiles: failed.confirmation,
+        }),
+        { state: "sleeping" },
+      );
+      assert.equal((await json("/container-running")).running, false);
+      assert.equal(
+        await bash(
+          `cat /workspace/small.txt; stat -c %s ${big} 2>/dev/null || true`,
+        ),
+        "small",
+        "everything else was saved",
+      );
+      assert.match((await state()).reason, /could not be saved/u);
+
+      // With memory again the same Computer saves all of the file, and an answer
+      // that was given to lose it loses nothing.
+      await control("limit-memory", { headroomMiB: 160 });
+      await control("raw", { command: writeBig });
+      const again = await post("/host-container-stop");
+      assert.equal(again.error, "unsaved_files", JSON.stringify(again));
+      await control("limit-memory", { headroomMiB: null });
+      assert.deepEqual(
+        await post("/host-container-stop", {
+          runtimeId: again.runtimeId,
+          losingFiles: again.confirmation,
+        }),
+        { state: "sleeping" },
+      );
+      assert.equal(await bash(`stat -c %s ${big}; rm ${big}`), "734003200\n");
+      assert.equal((await state()).reason, undefined);
+    }
+
     // Kill then reconstruct the JS owner before the next use. The VM variant
     // uses this same maintained DO abort; its guest remains separately owned.
     const reconstructed = await state();

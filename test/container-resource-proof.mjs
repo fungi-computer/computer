@@ -14,6 +14,16 @@ const exec = promisify(execFile);
 const image = await proofImage();
 const containers = [];
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** In the guest, every timer of an hour or more fires at once: a day passes. */
+const aDayPasses = `NODE_OPTIONS=--import=data:text/javascript,${encodeURIComponent(
+  `import timers from "node:timers";
+  import { syncBuiltinESMExports } from "node:module";
+  const real = timers.setTimeout;
+  const hurried = (run, ms, ...rest) => real(run, ms >= 3_600_000 ? 0 : ms, ...rest);
+  Object.defineProperties(hurried, Object.getOwnPropertyDescriptors(real));
+  globalThis.setTimeout = timers.setTimeout = hurried;
+  syncBuiltinESMExports();`,
+)}`;
 
 async function docker(...args) {
   const { stdout, stderr } = await exec("docker", args, {
@@ -51,6 +61,20 @@ async function start(name, extra = []) {
   );
   containers.push(id);
   return id;
+}
+
+async function running(id) {
+  return JSON.parse(
+    await docker("inspect", id, "--format", "{{json .State.Running}}"),
+  );
+}
+
+async function stopped(id) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (!(await running(id))) return;
+    await delay(100);
+  }
+  throw new Error("The container is still running past its runtime limit");
 }
 
 async function healthy(id) {
@@ -252,16 +276,32 @@ async function runProof() {
     "-e",
     "COMPUTER_MAX_RUNTIME_MS=1500",
   ]);
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const state = JSON.parse(
-      await docker("inspect", deadline, "--format", "{{json .State}}"),
-    );
-    if (!state.Running) break;
-    await delay(100);
-  }
+  await stopped(deadline);
   assert.match(await docker("logs", deadline), /runtime deadline reached/);
+
+  // A Computer has no limit of its own; a start that names a day keeps it.
+  const unlimited = await start(`computer-unlimited-${randomUUID()}`, [
+    "-e",
+    aDayPasses,
+  ]);
+  const oneDay = await start(`computer-one-day-${randomUUID()}`, [
+    "-e",
+    aDayPasses,
+    "-e",
+    "COMPUTER_MAX_RUNTIME_MS=86400000",
+  ]);
+  const unlimitedAddress = await healthy(unlimited);
+  await stopped(oneDay);
+  assert.match(await docker("logs", oneDay), /runtime deadline reached/);
+  assert.equal(await running(unlimited), true, "a day does not end a Computer");
+  assert.equal(
+    (await fetch(`http://${unlimitedAddress}/health`)).status,
+    200,
+    "a day does not disturb a Computer",
+  );
+  assert.doesNotMatch(await docker("logs", unlimited), /runtime deadline/);
   assert.equal((await fetch(`http://${neighbourAddress}/health`)).status, 200);
-  return "Computer PID, disk, CPU, memory and runtime bounds stopped abuse; neighbour stayed healthy";
+  return "Computer PID, disk, CPU, memory and runtime bounds stopped abuse; neighbour stayed healthy; a day did not end a Computer without a limit";
 }
 const [proof] = await Promise.allSettled([runProof()]);
 const outcomes = [proof];

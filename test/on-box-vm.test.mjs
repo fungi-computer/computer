@@ -7,6 +7,7 @@ import test from "node:test";
 import { URL } from "node:url";
 import {
   importSeamSigner,
+  seamBodyDigest,
   seamHeader,
   signSeamRequest,
   unsignedPayload,
@@ -158,7 +159,6 @@ test("a VM boots with vmd's sleep timer at its maximum and the Computer's size",
       sleepAfterMs: 86_400_000,
       size: "small",
       expectedRuntimeId: "runtime-one",
-      coldOnly: true,
     },
   ]);
 });
@@ -246,19 +246,22 @@ test("one VM's guest filling its replay history never refuses another VM's ingre
       },
     }),
   };
-  const ingress = async (hostId, vmId, path) => {
+  const ingress = async (hostId, vmId, path, body) => {
     const url = `https://hub.example/__computer-vm/${vmId}${path}`;
+    const method = body === undefined ? "GET" : "POST";
     const headers = new globalThis.Headers({
       [seamHeader]: await signSeamRequest(
         signers[hostId],
         "computer-vm-ingress",
-        "GET",
+        method,
         url,
-        unsignedPayload,
+        body === undefined
+          ? unsignedPayload
+          : await seamBodyDigest(Buffer.from(body)),
       ),
     });
     const response = await onBoxVmIngress(
-      new globalThis.Request(url, { headers }),
+      new globalThis.Request(url, { method, headers, body }),
       ingressEnv,
       computers,
     );
@@ -274,9 +277,14 @@ test("one VM's guest filling its replay history never refuses another VM's ingre
     404,
     "the flooding VM is refused inside its own partition",
   );
+  // Its host can still have it saved, and say that it ended.
+  assert.equal(await ingress("hel1", attacker, "/save-stop", "{}"), 200);
+  assert.equal(await ingress("hel1", attacker, "/exited", "{}"), 200);
   assert.equal(await ingress("hel1", victim, "/ws"), 200);
   assert.equal(await ingress("hel2", victim, "/ws"), 200);
   assert.deepEqual(reached, [
+    `${attacker}:/__vm/hel1/save-stop`,
+    `${attacker}:/__vm/hel1/exited`,
     `${victim}:/__vm/hel1/ws`,
     `${victim}:/__vm/hel2/ws`,
   ]);

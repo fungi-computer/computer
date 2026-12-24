@@ -1,7 +1,9 @@
+import { computerReasonWithoutNames } from "@fungi.computer/agar/computer-contracts";
 import { RuntimeRecovery } from "../dist/runtime-recovery.js";
 /* global Response, TransformStream */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import console from "node:console";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import {
@@ -635,42 +637,39 @@ test("fleet slots retain idempotent reservation and report unavailable storage a
   const { createFleetSlots } = await import("../dist/fleet/index.js");
   const database = new DatabaseSync(":memory:");
   try {
-    const slots = createFleetSlots(fromNodeSqlite(database), {
-      limit: 2,
-      retryAfterSeconds: 30,
-    });
+    const slots = createFleetSlots(fromNodeSqlite(database));
+    // The owner's rule, here: room beside at most one other.
+    const admits = (running) => running.length < 2;
     database.exec(
       "CREATE TABLE hub_team_running_computers(computer_id TEXT PRIMARY KEY) STRICT; INSERT INTO hub_team_running_computers VALUES ('retained')",
     );
     slots.ensure();
     assert.equal(slots.count(), 1);
     slots.release("retained", "retained");
-    const first = slots.reserve("one", "original");
-    const next = slots.reserve("one", "replacement");
+    const first = slots.reserve("one", "original", admits);
+    const next = slots.reserve("one", "replacement", admits);
     assert.equal(first.kind, "reserved");
     assert.equal(next.kind, "reserved");
     assert.equal(first.token, "original");
     assert.equal(next.token, "replacement");
-    assert.deepEqual(slots.reserve("one", "replacement"), next);
+    assert.deepEqual(slots.reserve("one", "replacement", admits), next);
     assert.equal(next.runningComputers, 1);
-    const second = slots.reserve("two", "slot-two");
+    const second = slots.reserve("two", "slot-two", admits);
     assert.equal(second.kind, "reserved");
     assert.equal(second.runningComputers, 2);
     slots.release("one", first.token);
     slots.release("two", next.token);
-    assert.deepEqual(slots.reserve("three", "slot-three"), {
-      kind: "capacity",
+    assert.deepEqual(slots.reserve("three", "slot-three", admits), {
+      kind: "refused",
       runningComputers: 2,
-      limit: 2,
-      retryAfterSeconds: 30,
     });
     slots.release("one", next.token);
     slots.release("one", next.token);
-    const third = slots.reserve("three", "slot-three");
+    const third = slots.reserve("three", "slot-three", admits);
     assert.equal(third.kind, "reserved");
     assert.equal(third.runningComputers, 2);
     database.close();
-    const failed = slots.reserve("four", "slot-four");
+    const failed = slots.reserve("four", "slot-four", admits);
     assert.equal(failed.kind, "unavailable");
     assert.ok(failed.cause instanceof Error);
   } finally {
@@ -792,86 +791,6 @@ test("an empty runtime roster does not hide an in-flight hosted operation", asyn
   }
 });
 
-test("a recycling restart stays pending across stop readback until its late boot is stopped", async (t) => {
-  const { FleetLifecycle } = await import("../dist/fleet/index.js");
-  let now = 1_000;
-  t.mock.method(Date, "now", () => now);
-  const database = new DatabaseSync(":memory:");
-  const entered = Promise.withResolvers();
-  const finish = Promise.withResolvers();
-  const watches = [];
-  let recycling;
-  let current = { running: true, runtimeId: "old", exit: null };
-  const backing = { kind: "on-box-vm", hostId: "host-one" };
-  try {
-    const fleet = new FleetLifecycle({
-      storage: {
-        ...fromNodeSqlite(database),
-        getAlarm: async () => null,
-        deleteAlarm: async () => undefined,
-        transaction: async (body) => body(),
-        setAlarm: async () => undefined,
-      },
-      alarm: { waitUntil: (work) => watches.push(work) },
-      computerId: "recycling",
-      backend: {
-        state: { id: { toString: () => "recycling" } },
-        onBoxVmHost: () => ({
-          inventory: async () => [
-            {
-              id: "recycling",
-              running: true,
-              runtimeId: "old",
-              lastActive: 1_000,
-            },
-          ],
-          state: async () => current,
-          destroy: async () => {
-            current = { running: false, runtimeId: null, exit: null };
-          },
-        }),
-        containerRunning: async () => current.running,
-        syncRecycledWorkspace: async () => undefined,
-        hostedContainerHost: () => ({
-          restart: async () => {
-            entered.resolve();
-            await finish.promise;
-            current = { running: true, runtimeId: "replacement", exit: null };
-            return { runtimeId: "replacement" };
-          },
-        }),
-      },
-    });
-    fleet.containerRuntimeStarted({
-      runtimeId: "old",
-      backing,
-      size: "default",
-      startedAt: now,
-    });
-    await Promise.all(watches);
-    now += 24 * 60 * 60_000;
-    recycling = fleet.recycle({
-      computerId: "recycling",
-      actions: new Set(["start"]),
-      expiresAt: now + 60_000,
-      provenance: { actor: "owner" },
-    });
-    await entered.promise;
-    assert.deepEqual(await fleet.stopAll("retirement"), []);
-    assert.equal(fleet.hasPendingOperations, true);
-    finish.resolve();
-    await recycling;
-    assert.equal(fleet.hasPendingOperations, false);
-    assert.deepEqual(await fleet.stopAll("retirement retry"), []);
-    assert.equal(current.running, false);
-  } finally {
-    finish.resolve();
-    await recycling;
-    await Promise.all(watches);
-    database.close();
-  }
-});
-
 test("multiple Computers start through the same fleet owner without crossing backend identities", async () => {
   const { FleetLifecycle } = await import("../dist/fleet/index.js");
   for (const computerId of ["A", "B"]) {
@@ -972,6 +891,8 @@ function idleFleet(
   {
     vm,
     beforeStop = () => Promise.resolve(),
+    // Runs once the runtime is gone; throwing loses the host's answer.
+    afterStop = () => undefined,
     backend = {},
     destroyKeepsRunning = false,
   },
@@ -989,12 +910,15 @@ function idleFleet(
   };
   const destroyed = [];
   const slept = [];
+  const ended = [];
+  const processes = { running: false };
   const saved = [];
   const stop = async (reason) => {
     await beforeStop();
     destroyed.push(reason);
     runtime.running = destroyKeepsRunning;
     runtime.exit = { reason, exitedAt: clock.now };
+    afterStop();
   };
   const fleet = new FleetLifecycle({
     storage: {
@@ -1014,7 +938,8 @@ function idleFleet(
       },
       ...backend,
       endedByIdleSleep: (backendId) => slept.push(backendId),
-      hasRunningProcesses: () => false,
+      endedByPlannedStop: (backendId) => ended.push(backendId),
+      hasRunningProcesses: () => processes.running,
       state: {
         id: { toString: () => "sleeper" },
         container: {
@@ -1025,7 +950,10 @@ function idleFleet(
         },
       },
       onBoxVmHost: () => ({
-        state: async () => ({ ...runtime }),
+        state: async () => {
+          if (runtime.unreadable) throw new Error("VM host unreachable");
+          return { ...runtime };
+        },
         // The host saw no traffic to this VM.
         inventory: async () => [],
         destroy: async () => {
@@ -1057,6 +985,8 @@ function idleFleet(
     runtime,
     destroyed,
     slept,
+    ended,
+    processes,
     fleet,
     interval,
   };
@@ -1358,7 +1288,7 @@ test("enforcement confirmation does not begin another idle save while destructio
   }
 });
 
-for (const mode of ["usage", "suspension", "erasure"]) {
+for (const mode of ["suspension", "erasure"]) {
   for (const failure of ["rejecting", "hanging"]) {
     for (const vm of [false, true]) {
       test(`${mode} enforcement destroys and releases after a ${failure} save (${vm ? "VM" : "platform"})`, async (t) => {
@@ -1366,26 +1296,19 @@ for (const mode of ["usage", "suspension", "erasure"]) {
         t.mock.timers.enable({ apis: ["setTimeout"] });
         const lostSave = new Error("guest refused Workspace pull");
         const pending = Promise.withResolvers();
-        const { fleet, backing, runtime, database } = idleFleet(
-          t,
-          FleetLifecycle,
-          {
-            vm,
-            backend: {
-              syncRecycledWorkspace: () =>
-                failure === "rejecting"
-                  ? Promise.reject(lostSave)
-                  : pending.promise,
-            },
+        const { fleet, runtime, database } = idleFleet(t, FleetLifecycle, {
+          vm,
+          backend: {
+            syncRecycledWorkspace: () =>
+              failure === "rejecting"
+                ? Promise.reject(lostSave)
+                : pending.promise,
           },
-        );
+        });
         try {
           fleet.takeFacts();
           // Erasure uses the same suspension stop path in ComputerDO.eraseForTeam.
-          const stopped =
-            mode === "usage"
-              ? fleet.stop([backing])
-              : fleet.stopAll("Team suspension");
+          const stopped = fleet.stopAll("Team suspension");
           await setImmediate();
           if (failure === "hanging") {
             t.mock.timers.tick(9_999);
@@ -1422,33 +1345,30 @@ for (const mode of ["usage", "suspension", "erasure"]) {
   }
 }
 
-for (const mode of ["usage", "suspension"]) {
-  test(`${mode} stop saves the last terminal edit before destroying the runtime`, async (t) => {
-    const { FleetLifecycle } = await import("../dist/fleet/index.js");
-    let guestFile = "last terminal edit";
-    let workspaceFile;
-    const { fleet, backing, runtime, database } = idleFleet(t, FleetLifecycle, {
-      vm: true,
-      backend: {
-        containerRunning: async () => runtime.running,
-        syncRecycledWorkspace: async () => {
-          workspaceFile = guestFile;
-        },
+test("suspension stop saves the last terminal edit before destroying the runtime", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  let guestFile = "last terminal edit";
+  let workspaceFile;
+  const { fleet, runtime, database } = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    backend: {
+      containerRunning: async () => runtime.running,
+      syncRecycledWorkspace: async () => {
+        workspaceFile = guestFile;
       },
-      beforeStop: async () => {
-        guestFile = undefined;
-      },
-    });
-    try {
-      if (mode === "usage") await fleet.stop([backing]);
-      else await fleet.stopAll("Team suspension");
-      assert.equal(runtime.running, false);
-      assert.equal(workspaceFile, "last terminal edit");
-    } finally {
-      database.close();
-    }
+    },
+    beforeStop: async () => {
+      guestFile = undefined;
+    },
   });
-}
+  try {
+    await fleet.stopAll("Team suspension");
+    assert.equal(runtime.running, false);
+    assert.equal(workspaceFile, "last terminal edit");
+  } finally {
+    database.close();
+  }
+});
 
 test("terminal and preview traffic count as on-box VM activity", async (t) => {
   const { FleetLifecycle } = await import("../dist/fleet/index.js");
@@ -1593,13 +1513,59 @@ test("a save that keeps failing keeps the Computer up and says so loudly on the 
     );
     clock.now += minute;
   }
-  // Never stopped unsaved, and only the third failure is the loud one.
+  // Never stopped unsaved.
   assert.deepEqual(destroyed, []);
   assert.deepEqual(events, [
     ["computer_idle_stop_failed"],
     ["computer_idle_stop_failed"],
-    ["computer_idle_stop_failed", "computer_idle_stop_stuck"],
+    ["computer_idle_stop_failed"],
   ]);
+});
+
+test("a save that keeps failing names its cause and time, and is told once a day until one works", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const { ComputerFilesNotStoredError } =
+    await import("../dist/unsaved-files.js");
+  const { WorkspaceSaveTimedOutError } =
+    await import("../dist/workspace-save-deadline.js");
+  let failure = new ComputerFilesNotStoredError(2);
+  const { clock, database, fleet } = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    backend: {
+      syncRecycledWorkspace: async () => {
+        if (failure !== null) throw failure;
+      },
+    },
+  });
+  const recovery = new RuntimeRecovery(fromNodeSqlite(database));
+  const notice = () => recovery.reason("vm-host-one", "runtime-one");
+  const watch = async (minutes) => {
+    for (let passed = 0; passed < minutes; passed += 10) {
+      clock.now += 10 * minute;
+      await fleet.observe();
+    }
+  };
+  clock.now += sleepWindow;
+  await watch(10);
+  const since = clock.now;
+  assert.match(notice(), /not been saved yet\..*its disk may be full/u);
+  await watch(50);
+  assert.deepEqual(fleet.takeStuckSaves(), []);
+  await watch(10);
+  assert.deepEqual(fleet.takeStuckSaves(), [{ cause: "disk", since }]);
+  await watch(20 * 60);
+  assert.deepEqual(fleet.takeStuckSaves(), []);
+  failure = new WorkspaceSaveTimedOutError();
+  await watch(4 * 60);
+  assert.deepEqual(fleet.takeStuckSaves(), [{ cause: "slow", since }]);
+  assert.match(notice(), /more to save than fits/u);
+  // A failure nobody repeated says nothing about now.
+  clock.now += 25 * 60 * minute;
+  assert.deepEqual(fleet.takeStuckSaves(), []);
+  failure = null;
+  await watch(10);
+  assert.equal(notice(), undefined);
+  assert.deepEqual(fleet.takeStuckSaves(), []);
 });
 
 test("the owner sees the pool-full cause while the Computer sleeps, and a new runtime clears it", async (t) => {
@@ -1647,35 +1613,40 @@ test("the owner sees the pool-full cause while the Computer sleeps, and a new ru
   }
 });
 
-/** A guest with one file, saved and then held the way Restart holds it. */
+/** A guest with one file, asked to save and stop. */
 function bumpedFleet(t, FleetLifecycle, { save, ...options } = {}) {
   const files = { guest: "last terminal edit", workspace: undefined };
   const f = idleFleet(t, FleetLifecycle, {
     vm: true,
+    beforeStop: () => Promise.resolve(),
     ...options,
     backend: {
       describeBackends: () => [],
-      attachedBackends: () => [],
-      syncRecycledWorkspace: async () => {
+      attachedBackends: () => [f.backing],
+      requireHostedRoute: () => ({ backing: f.backing, id: "vm-host-one" }),
+      syncRecycledWorkspace: async (backing, runtimeId, options) => {
         const { guest } = files;
-        await save?.({ ...f, files });
+        await save?.({ ...f, files }, options);
         files.workspace = guest;
+        // As the real save does: only a recorded save makes the stop a safe one.
+        new RuntimeRecovery(fromNodeSqlite(f.database)).saved(
+          backing,
+          runtimeId,
+        );
       },
     },
   });
   t.after(() => f.database.close());
-  const ended = [];
   const bump = (input) =>
-    f.fleet.saveAndStopForBump(
-      {
-        hostId: "host-one",
-        runtimeId: "runtime-one",
-        deadlineAt: f.clock.now + 40_000,
-        ...input,
-      },
-      (id) => ended.push(id),
-    );
-  return { ...f, files, ended, bump };
+    f.fleet.saveAndStop({
+      hostId: "host-one",
+      runtimeId: "runtime-one",
+      deadlineAt: f.clock.now + 40_000,
+      cause: "made-room",
+      onlyIfIdle: false,
+      ...input,
+    });
+  return { ...f, files, bump };
 }
 const running = { state: "running" };
 const madeRoom = {
@@ -1704,6 +1675,350 @@ test("a bump saves before it stops, says why, and the next wake clears it", asyn
     startedAt: f.clock.now,
   });
   assert.deepEqual(f.fleet.readObservedComputerState(), running);
+});
+
+test("a save check saves once and leaves the Computer running, or says it cannot", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  let saves = 0;
+  const f = bumpedFleet(t, FleetLifecycle, {
+    save: async () => void saves++,
+  });
+  const check = { cause: "host-update", saveOnly: true };
+  assert.equal(await f.bump(check), "saved");
+  assert.equal(saves, 1);
+  assert.equal(f.files.workspace, "last terminal edit");
+  assert.equal(await f.bump({ ...check, runtimeId: "old" }), "superseded");
+  assert.deepEqual(f.destroyed, []);
+  assert.deepEqual(f.fleet.readObservedComputerState(), running);
+  const broken = bumpedFleet(t, FleetLifecycle, {
+    save: () => Promise.reject(new Error("Workspace unavailable")),
+  });
+  await assert.rejects(broken.bump(check), /Workspace unavailable/);
+  assert.equal(broken.runtime.running, true);
+});
+
+test("a Computer an operator gave up says what was lost, and since when", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const { RuntimeRecovery } = await import("../dist/runtime-recovery.js");
+  const f = bumpedFleet(t, FleetLifecycle);
+  const ended = {
+    runtimeId: "runtime-one",
+    reason: "ended for a host update: its files could not be saved",
+    code: "host_update_unsaved",
+    exitedAt: f.clock.now,
+  };
+  f.runtime.running = false;
+  assert.equal(f.fleet.runtimeExited("host-one", ended), true);
+  await f.fleet.observe();
+  assert.deepEqual(f.fleet.readObservedComputerState(), {
+    state: "sleeping",
+    reason:
+      "its server had to be updated and this Computer's files could not be saved. No save is recorded, so work since it started can be lost.",
+  });
+  const recovery = new RuntimeRecovery(fromNodeSqlite(f.database));
+  recovery.saved(f.backing, "runtime-one");
+  const at = new Date(recovery.lastSavedAt(f.backing)).toUTCString();
+  assert.deepEqual(f.fleet.readObservedComputerState(), {
+    state: "sleeping",
+    reason: `its server had to be updated and this Computer's files could not be saved. Changes since the last save, on ${at}, were lost.`,
+  });
+  recovery.started({
+    runtimeId: "runtime-two",
+    backing: f.backing,
+    size: "default",
+    startedAt: f.clock.now,
+    recoveredFrom: { reason: ended.reason },
+  });
+  assert.match(
+    recovery.reason("vm-host-one", "runtime-two"),
+    /^The Computer was ended for a server update/,
+  );
+});
+
+test("a crashed Computer says so while it is stopped, and a saved stop does not", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const { RuntimeRecovery } = await import("../dist/runtime-recovery.js");
+  const f = bumpedFleet(t, FleetLifecycle);
+  const recovery = new RuntimeRecovery(fromNodeSqlite(f.database));
+  recovery.started({
+    runtimeId: "runtime-one",
+    backing: f.backing,
+    size: "default",
+    startedAt: f.clock.now,
+  });
+  recovery.saved(f.backing, "runtime-one");
+  const crash = {
+    runtimeId: "runtime-one",
+    reason: "VMM exited",
+    exitedAt: f.clock.now,
+  };
+  f.runtime.running = false;
+  assert.equal(f.fleet.runtimeExited("host-one", crash), true);
+  await f.fleet.observe();
+  const at = new Date(recovery.lastSavedAt(f.backing)).toUTCString();
+  const sleeping = {
+    state: "sleeping",
+    reason: `it stopped unexpectedly. Changes since its last confirmed save, on ${at}, may be lost. Start it to go on with the saved files.`,
+  };
+  assert.deepEqual(f.fleet.readObservedComputerState(), sleeping);
+  // The same exit after a stop that saved is the stop's own, not a crash.
+  recovery.recordStop(f.backing, "runtime-one", "saved", crash.reason);
+  assert.deepEqual(f.fleet.readObservedComputerState(), { state: "sleeping" });
+  // An exit of a runtime this Computer never saw run claims nothing.
+  assert.equal(
+    recovery.endedUnsaved(f.backing, { ...crash, runtimeId: "other" }),
+    undefined,
+  );
+  assert.match(
+    recovery.endedUnsaved(f.backing, {
+      ...crash,
+      reason: "runtime deadline after 86400000 ms",
+    }),
+    /^it reached its time limit before its files/u,
+  );
+});
+
+/** A Computer whose one runtime started, and saved once, on a VM host. */
+async function savedRuntime(t, options) {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const f = bumpedFleet(t, FleetLifecycle, options);
+  const recovery = new RuntimeRecovery(fromNodeSqlite(f.database));
+  const started = (runtimeId) =>
+    recovery.started({
+      runtimeId,
+      backing: f.backing,
+      size: "default",
+      startedAt: f.clock.now,
+    });
+  started("runtime-one");
+  recovery.saved(f.backing, "runtime-one");
+  return { ...f, recovery, started };
+}
+const mayBeLost =
+  /^The server it ran on stopped unexpectedly\. Changes since its last confirmed save, on .+, may be lost\./u;
+
+test("a runtime that vanished with its VM host is no saved stop", async (t) => {
+  const f = await savedRuntime(t);
+  // A restarted vmd knows nothing of the VMs that ended with it.
+  Object.assign(f.runtime, { running: false, runtimeId: null, exit: null });
+  assert.match((await f.fleet.readComputerState()).reason, mayBeLost);
+  await f.fleet.observe();
+  assert.match(f.fleet.readObservedComputerState().reason, mayBeLost);
+  f.started("runtime-two");
+  assert.match(
+    f.recovery.reason("vm-host-one", "runtime-two"),
+    /^The server it ran on stopped unexpectedly\..*Unsaved writes may be lost/u,
+  );
+});
+
+test("a VM host that forgot a saved stop, or never ran the Computer, claims no loss", async (t) => {
+  const f = await savedRuntime(t);
+  const never = new RuntimeRecovery(
+    fromNodeSqlite(new DatabaseSync(":memory:")),
+  );
+  never.started({
+    runtimeId: "first",
+    backing: f.backing,
+    size: "default",
+    startedAt: f.clock.now,
+  });
+  assert.equal(never.reason("vm-host-one", "first"), undefined);
+  assert.equal(await f.bump(), "stopped");
+  Object.assign(f.runtime, { running: false, runtimeId: null, exit: null });
+  await f.fleet.observe();
+  assert.deepEqual(f.fleet.readObservedComputerState(), madeRoom);
+  assert.deepEqual(await f.fleet.readComputerState(), { state: "sleeping" });
+  f.started("runtime-two");
+  assert.equal(f.recovery.reason("vm-host-one", "runtime-two"), undefined);
+});
+
+test("a container host that tells of no end claims no loss", () => {
+  const recovery = new RuntimeRecovery(
+    fromNodeSqlite(new DatabaseSync(":memory:")),
+  );
+  const backing = { kind: "platform-container" };
+  const start = { backing, size: "default", startedAt: 1 };
+  recovery.started({ ...start, runtimeId: "first" });
+  assert.equal(recovery.endedUnsaved(backing, null), undefined);
+  // Its owner gave up what was unsaved and restarted it.
+  recovery.started({ ...start, runtimeId: "second" });
+  assert.equal(recovery.reason("platform-container", "second"), undefined);
+});
+
+test("a live host that names no stopped runtime still tells of the crash, not of a failed start", async (t) => {
+  const f = await savedRuntime(t);
+  Object.assign(f.runtime, {
+    running: false,
+    runtimeId: null,
+    exit: { reason: "VMM exited", exitedAt: f.clock.now },
+  });
+  assert.match(
+    (await f.fleet.readComputerState()).reason,
+    /^it stopped unexpectedly\. Changes since/u,
+  );
+  f.recovery.recordStop(f.backing, "runtime-one", "saved", "destroyed");
+  f.runtime.exit.reason = "Launch failed: no memory";
+  assert.deepEqual(await f.fleet.readComputerState(), { state: "sleeping" });
+});
+
+test("a crash keeps the names of the files known to be unsaved", async (t) => {
+  const f = await savedRuntime(t);
+  const files = { paths: ["/workspace/disk.img"], total: 1 };
+  f.recovery.leftUnsaved("vm-host-one", "runtime-one", files);
+  Object.assign(f.runtime, {
+    running: false,
+    runtimeId: null,
+    exit: { reason: "VMM exited", exitedAt: f.clock.now },
+  });
+  await f.fleet.observe();
+  for (const state of [
+    f.fleet.readObservedComputerState(),
+    await f.fleet.readComputerState(),
+  ]) {
+    assert.deepEqual(state.unsavedFiles, files);
+    assert.match(
+      state.reason,
+      /^it stopped unexpectedly\..*\/workspace\/disk\.img/u,
+    );
+    const nameless = computerReasonWithoutNames(state.reason);
+    assert.match(nameless, /^it stopped unexpectedly\./u);
+    assert.doesNotMatch(nameless, /disk\.img/u);
+  }
+});
+
+test("a saved stop whose answer was lost stays a saved stop", async (t) => {
+  const lost = () => {
+    throw new Error("connection closed");
+  };
+  const f = await savedRuntime(t, { afterStop: lost });
+  assert.deepEqual(await f.fleet.stopHostedComputer(), { state: "sleeping" });
+  assert.deepEqual(f.fleet.readObservedComputerState(), { state: "sleeping" });
+
+  // The host cannot be asked either: the stop fails, and the record stands.
+  const silent = await savedRuntime(t, {
+    afterStop: () => {
+      silent.runtime.unreadable = true;
+      lost();
+    },
+  });
+  await assert.rejects(silent.fleet.stopHostedComputer(), /connection closed/u);
+  silent.runtime.unreadable = false;
+  await silent.fleet.observe();
+  assert.deepEqual(silent.fleet.readObservedComputerState(), {
+    state: "sleeping",
+  });
+});
+
+for (const unreadable of [false, true])
+  test(`a stop that never happened saves nothing for a later end${unreadable ? ", also when the host could not say so" : ""}`, async (t) => {
+    const f = await savedRuntime(t, {
+      destroyKeepsRunning: true,
+      afterStop: () => {
+        Object.assign(f.runtime, { exit: null, unreadable });
+        throw new Error("connection closed");
+      },
+    });
+    await assert.rejects(f.fleet.stopHostedComputer(), /connection closed/u);
+    f.runtime.unreadable = false;
+    // Only a host that could not answer has to be asked again.
+    if (unreadable) await f.fleet.observe();
+    assert.deepEqual(f.fleet.readObservedComputerState(), running);
+    Object.assign(f.runtime, { running: false, runtimeId: null, exit: null });
+    await f.fleet.observe();
+    assert.match(f.fleet.readObservedComputerState().reason, mayBeLost);
+  });
+
+for (const later of ["save", "command"])
+  test(`a ${later} after a stop nobody answered means that stop saved nothing for a later crash`, async (t) => {
+    const f = await savedRuntime(t, {
+      destroyKeepsRunning: true,
+      afterStop: () => {
+        Object.assign(f.runtime, { exit: null, unreadable: true });
+        throw new Error("connection closed");
+      },
+    });
+    await assert.rejects(f.fleet.stopHostedComputer(), /connection closed/u);
+    f.runtime.unreadable = false;
+    // The guest answers before the watch looks at the host again.
+    if (later === "save") f.recovery.saved(f.backing, "runtime-one");
+    else
+      await f.fleet.run(hostGrant("sleeper"), f.backing, () =>
+        Promise.resolve(f.runtime.runtimeId),
+      );
+    Object.assign(f.runtime, { running: false, runtimeId: null, exit: null });
+    await f.fleet.observe();
+    assert.match(f.fleet.readObservedComputerState().reason, mayBeLost);
+  });
+
+test("nobody pays for the hours a VM host was down", async (t) => {
+  const { FleetLifecycle, computerKeepAwake } =
+    await import("../dist/fleet/index.js");
+  const { clock, database, backing, runtime, fleet, interval } = idleFleet(
+    t,
+    FleetLifecycle,
+    { vm: true },
+  );
+  computerKeepAwake(fromNodeSqlite(database).sql, true);
+  clock.now += 2 * minute;
+  await fleet.observe();
+  const lastSeen = clock.now;
+  assert.equal(interval().observedAt, lastSeen);
+  // Nobody can say when in these hours it ended, and it did not run in them.
+  runtime.unreadable = true;
+  clock.now += 5 * 60 * minute;
+  fleet.usage.touchActivity(backing, clock.now);
+  await assert.rejects(fleet.observe(), /VM host unreachable/u);
+  Object.assign(runtime, {
+    unreadable: false,
+    running: false,
+    runtimeId: null,
+    exit: null,
+  });
+  await fleet.observe();
+  assert.equal(interval().ended, true);
+  assert.equal(interval().observedAt, lastSeen);
+  // An owner's Restart closes the meter itself, at the same time.
+  assert.equal(await fleet.endedAt("runtime-one", backing), lastSeen);
+});
+
+test("a host that was only out of reach still bills the time the Computer ran", async (t) => {
+  const { FleetLifecycle, computerKeepAwake } =
+    await import("../dist/fleet/index.js");
+  const { clock, database, backing, runtime, fleet, interval } = idleFleet(
+    t,
+    FleetLifecycle,
+    { vm: true },
+  );
+  computerKeepAwake(fromNodeSqlite(database).sql, true);
+  runtime.unreadable = true;
+  clock.now += 60 * minute;
+  await assert.rejects(fleet.observe(), /VM host unreachable/u);
+  runtime.unreadable = false;
+  assert.equal(await fleet.endedAt("runtime-one", backing), null);
+  await fleet.observe();
+  assert.equal(interval().ended, false);
+  assert.equal(interval().observedAt, clock.now);
+});
+
+test("stops waiting behind a third run one at a time and keep the owner's reason", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const saving = { now: 0, most: 0 };
+  const f = bumpedFleet(t, FleetLifecycle, {
+    save: async () => {
+      saving.most = Math.max(saving.most, ++saving.now);
+      await setImmediate();
+      saving.now--;
+      if (saves++ === 0) throw new Error("Workspace unavailable");
+    },
+  });
+  let saves = 0;
+  const first = f.bump();
+  const waiting = [f.bump(), f.bump()];
+  await assert.rejects(first, /Workspace unavailable/);
+  assert.deepEqual(await Promise.all(waiting), ["stopped", "superseded"]);
+  assert.equal(saving.most, 1, "two stops never save at once");
+  assert.deepEqual(f.destroyed, ["owner restart"]);
+  assert.deepEqual(f.fleet.readObservedComputerState(), madeRoom);
 });
 
 for (const [name, expected, options, input] of [
@@ -1735,10 +2050,283 @@ for (const [name, expected, options, input] of [
     assert.deepEqual(f.destroyed, []);
     assert.equal(f.runtime.running, true);
     assert.deepEqual(f.fleet.readObservedComputerState(), running);
-    assert.equal(f.fleet.usage.stoppedByBump(), false);
+    assert.equal(f.fleet.usage.plannedStopCause(), null);
   });
 
-test("a command in flight keeps its Computer, and one sent during the save waits and then runs", async (t) => {
+for (const [how, end, reason] of [
+  [
+    "a start's own time limit",
+    (f) => f.bump({ cause: "runtime-limit" }),
+    "it reached the longest time one run can last. Your files were saved, except: /workspace/a.raw, /workspace/b.raw, /workspace/c.raw and 22 more. Programs that were running have ended.",
+  ],
+  [
+    "a Team key's Stop, which nobody can answer for,",
+    (f) => f.fleet.stopHostedComputer({ leavesSkippedFiles: true }),
+    "Your files were saved, except: /workspace/a.raw, /workspace/b.raw, /workspace/c.raw and 22 more.",
+  ],
+  [
+    "idle Sleep",
+    (f) => {
+      f.clock.now += 24 * 60 * 60_000;
+      return f.fleet.stopIdleRuntime("runtime-one");
+    },
+    "Your files were saved, except: /workspace/a.raw, /workspace/b.raw, /workspace/c.raw and 22 more.",
+  ],
+])
+  test(`${how} goes ahead and names the files it could not save`, async (t) => {
+    const { FleetLifecycle } = await import("../dist/fleet/index.js");
+    const { RuntimeRecovery } = await import("../dist/runtime-recovery.js");
+    const unsavedFiles = {
+      paths: ["a", "b", "c", "d"].map((name) => `/workspace/${name}.raw`),
+      total: 25,
+    };
+    const f = bumpedFleet(t, FleetLifecycle, {
+      save: async (fleet) => {
+        const recovery = new RuntimeRecovery(fromNodeSqlite(fleet.database));
+        recovery.saved(fleet.backing, "runtime-one");
+        recovery.leftUnsaved("vm-host-one", "runtime-one", unsavedFiles);
+      },
+    });
+    await end(f);
+    assert.equal(f.runtime.running, false);
+    assert.deepEqual(f.fleet.readObservedComputerState(), {
+      state: "sleeping",
+      reason,
+      unsavedFiles,
+    });
+    // The next runtime starts with a clean list and says once what was lost.
+    const recovery = new RuntimeRecovery(fromNodeSqlite(f.database));
+    recovery.started({
+      runtimeId: "runtime-two",
+      backing: f.backing,
+      size: "default",
+      startedAt: f.clock.now,
+    });
+    assert.equal(recovery.unsavedFiles("vm-host-one"), null);
+    assert.equal(
+      recovery.reason("vm-host-one", "runtime-two"),
+      "These files could not be saved when it last stopped and are gone: /workspace/a.raw, /workspace/b.raw, /workspace/c.raw and 22 more.",
+    );
+  });
+
+test("saved files that only miss the Computer's own disk are named while it runs, and no stop asks or tells of a loss", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const { RuntimeRecovery } = await import("../dist/runtime-recovery.js");
+  const files = { paths: ["/workspace/rows.db"], total: 1 };
+  const f = bumpedFleet(t, FleetLifecycle, {
+    save: async (fleet) => {
+      const recovery = new RuntimeRecovery(fromNodeSqlite(fleet.database));
+      recovery.leftUnplaced("vm-host-one", "runtime-one", files);
+      recovery.saved(fleet.backing, "runtime-one");
+    },
+  });
+  const recovery = new RuntimeRecovery(fromNodeSqlite(f.database));
+  recovery.leftUnplaced("vm-host-one", "runtime-one", files);
+  assert.equal(
+    recovery.reason("vm-host-one", "runtime-one"),
+    "These files are saved, but could not be put on this Computer's disk, which may be full: /workspace/rows.db.",
+  );
+  assert.equal(recovery.unsavedFiles("vm-host-one"), null);
+  // A person's Stop goes ahead without a question.
+  assert.deepEqual(await f.fleet.stopHostedComputer(), { state: "sleeping" });
+  assert.deepEqual(f.fleet.readObservedComputerState(), { state: "sleeping" });
+  const start = {
+    backing: f.backing,
+    size: "default",
+    startedAt: f.clock.now,
+  };
+  recovery.started({ ...start, runtimeId: "runtime-two" });
+  assert.equal(recovery.reason("vm-host-one", "runtime-two"), undefined);
+
+  // Beside lost files with long names, a reason keeps within its bound.
+  const long = {
+    paths: ["a", "b", "c"].map((name) => `/${name.repeat(400)}`),
+    total: 3,
+  };
+  recovery.leftUnsaved("vm-host-one", "runtime-two", long);
+  recovery.started({ ...start, runtimeId: "runtime-three" });
+  recovery.leftUnplaced("vm-host-one", "runtime-three", long);
+  const both = recovery.reason("vm-host-one", "runtime-three");
+  assert.match(both, /are gone: .*Some files are saved, but could not/u);
+  assert.ok(both.length <= 1_024);
+  recovery.leftUnplaced("vm-host-one", "runtime-three", null);
+  assert.match(
+    recovery.reason("vm-host-one", "runtime-three"),
+    /are gone: [^:]*\.$/u,
+  );
+});
+
+test("a save that failed to store files ends nothing but an agreed Stop, a suspension, or the host", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const { RuntimeRecovery } = await import("../dist/runtime-recovery.js");
+  const { ComputerFilesNotStoredError } =
+    await import("../dist/unsaved-files.js");
+  const failing = {
+    save: async (fleet, options) => {
+      const files = { paths: ["/workspace/a.db"], total: 1, failed: 1 };
+      const recovery = new RuntimeRecovery(fromNodeSqlite(fleet.database));
+      recovery.leftUnsaved("vm-host-one", "runtime-one", files);
+      if (options?.asksOwner !== true) throw new ComputerFilesNotStoredError(1);
+      recovery.saved(fleet.backing, "runtime-one");
+    },
+  };
+  const f = bumpedFleet(t, FleetLifecycle, failing);
+  f.clock.now += 24 * 60 * 60_000;
+  await assert.rejects(f.fleet.stopIdleRuntime("runtime-one"));
+  await assert.rejects(f.bump({ cause: "runtime-limit" }));
+  assert.deepEqual(f.destroyed, []);
+  const refused = await f.fleet.stopHostedComputer().catch((error) => error);
+  assert.equal(refused.name, "ComputerLosesFilesError");
+  assert.deepEqual(f.destroyed, []);
+  assert.deepEqual(
+    await f.fleet.stopHostedComputer({
+      agreed: {
+        runtimeId: "runtime-one",
+        losingFiles: refused.confirmation,
+      },
+    }),
+    { state: "sleeping" },
+  );
+  assert.equal(f.runtime.running, false);
+  assert.equal(
+    f.fleet.readObservedComputerState().reason,
+    "Your files were saved, except: /workspace/a.db.",
+  );
+
+  // Suspension saves what it can and ends it at once.
+  const suspended = bumpedFleet(t, FleetLifecycle, failing);
+  t.mock.method(console, "error", () => undefined);
+  t.mock.method(console, "warn", () => undefined);
+  assert.deepEqual(await suspended.fleet.stopAll("Team suspended"), []);
+  assert.equal(suspended.runtime.running, false);
+
+  // The VM host's own end at a start's time limit asks nobody.
+  const ended = bumpedFleet(t, FleetLifecycle, failing);
+  await assert.rejects(ended.bump({ cause: "runtime-limit" }));
+  ended.runtime.running = false;
+  assert.equal(
+    ended.fleet.runtimeExited("host-one", {
+      runtimeId: "runtime-one",
+      reason: "destroyed",
+      exitedAt: ended.clock.now,
+    }),
+    true,
+  );
+  await ended.fleet.observe();
+  assert.equal(
+    ended.fleet.readObservedComputerState().reason,
+    "These files were not saved: /workspace/a.db.",
+  );
+});
+
+test("a guest's report is bounded and printable, and a bad one is refused", async () => {
+  const { readUnsavedFiles } = await import("../dist/unsaved-files.js");
+  const { computerUnsavedFilesText } =
+    await import("@fungi.computer/agar/computer-contracts");
+  assert.equal(readUnsavedFiles(undefined), null);
+  assert.equal(readUnsavedFiles({ paths: [], total: 0 }), null);
+  const long = `/workspace/${"x".repeat(5_000)}/end.raw`;
+  const files = readUnsavedFiles({
+    paths: ["/workspace/a\u202Eb\n.raw", long],
+    total: 1,
+  });
+  assert.equal(files.paths[0], "/workspace/a\uFFFDb\uFFFD.raw");
+  assert.equal(files.paths[1].length, 1_024);
+  assert.match(files.paths[1], /\/end\.raw$/u);
+  assert.equal(files.total, 2);
+  assert.ok(computerUnsavedFilesText(files).length < 1_024);
+  assert.throws(() =>
+    readUnsavedFiles({ paths: Array(21).fill("/workspace/a"), total: 21 }),
+  );
+});
+
+for (const [cause, reason] of [
+  ["host-update", "it was stopped for an update."],
+  ["runtime-limit", "it reached the longest time one run can last."],
+  [
+    "usage-refused",
+    "its usage could not be charged to the Team. Check the Team's credit.",
+  ],
+  ["usage-unrecorded", "Fungi could not record its usage."],
+])
+  test(`a planned stop for ${cause} says so and is never read as a crash`, async (t) => {
+    const { FleetLifecycle } = await import("../dist/fleet/index.js");
+    const { RuntimeRecovery } = await import("../dist/runtime-recovery.js");
+    const f = bumpedFleet(t, FleetLifecycle);
+    const recovery = new RuntimeRecovery(fromNodeSqlite(f.database));
+    recovery.saved(f.backing, "runtime-one");
+    assert.equal(await f.bump({ cause }), "stopped");
+    assert.deepEqual(f.fleet.readObservedComputerState(), {
+      state: "sleeping",
+      reason: `${reason} Your files were saved. Programs that were running have ended.`,
+    });
+    // vmd's exit words reach the next start; a saved stop is not a crash.
+    recovery.started({
+      runtimeId: "runtime-two",
+      backing: f.backing,
+      recoveredFrom: { reason: f.destroyed[0], exitedAt: f.clock.now },
+    });
+    assert.equal(recovery.reason("vm-host-one", "runtime-two"), undefined);
+  });
+
+test("only an idle Computer is stopped when others could make the room", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  let saves = 0;
+  const f = bumpedFleet(t, FleetLifecycle, { save: async () => void saves++ });
+  const ask = () => f.bump({ onlyIfIdle: true });
+  assert.equal(await ask(), "in-use", "it was used a moment ago");
+  f.clock.now += 11 * minute;
+  f.processes.running = true;
+  assert.equal(await ask(), "in-use", "a command is still running");
+  f.processes.running = false;
+  const { computerKeepAwake } = await import("../dist/fleet/keep-awake.js");
+  const { sql } = fromNodeSqlite(f.database);
+  computerKeepAwake(sql, true);
+  assert.equal(await ask(), "in-use", "its owner keeps it awake");
+  computerKeepAwake(sql, false);
+  assert.equal(saves, 0, "a declined ask never saves");
+  assert.equal(await ask(), "stopped");
+  assert.equal(saves, 2);
+});
+
+test("a stop that no longer waits for idle interrupts a command, with its files saved", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const f = bumpedFleet(t, FleetLifecycle);
+  await f.fleet.run(hostGrant("sleeper"), f.backing, async () => {
+    assert.equal(await f.bump({ onlyIfIdle: true }), "in-use");
+    assert.equal(await f.bump(), "stopped");
+  });
+  assert.equal(f.files.workspace, "last terminal edit");
+});
+
+test("a container is saved and ended for unrecorded usage without a VM host", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const f = bumpedFleet(t, FleetLifecycle, { vm: false });
+  assert.equal(await f.bump({ cause: "made-room" }), "superseded");
+  assert.equal(
+    await f.bump({ cause: "usage-unrecorded", hostId: undefined }),
+    "stopped",
+  );
+  assert.equal(f.files.workspace, "last terminal edit");
+  assert.equal(f.runtime.running, false);
+});
+
+test("running time nobody recorded grows until a usage fact is taken", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const f = bumpedFleet(t, FleetLifecycle);
+  f.processes.running = true;
+  f.clock.now += 9 * minute;
+  await f.fleet.observe();
+  assert.equal(f.fleet.usage.unmeteredMs("runtime-one"), 9 * minute);
+  f.fleet.usage.acknowledge(f.fleet.usage.pending());
+  assert.equal(f.fleet.usage.unmeteredMs("runtime-one"), 0);
+  f.clock.now += 2 * minute;
+  await f.fleet.observe();
+  assert.equal(f.fleet.usage.unmeteredMs("runtime-one"), 2 * minute);
+  assert.equal(f.fleet.usage.unmeteredMs("runtime-gone"), 0);
+});
+
+test("a command sent during the save waits and then runs", async (t) => {
   const { FleetLifecycle } = await import("../dist/fleet/index.js");
   const saving = Promise.withResolvers();
   const saved = Promise.withResolvers();
@@ -1747,9 +2335,6 @@ test("a command in flight keeps its Computer, and one sent during the save waits
       saving.resolve();
       await saved.promise;
     },
-  });
-  await f.fleet.run(hostGrant("sleeper"), f.backing, async () => {
-    assert.equal(await f.bump(), "busy");
   });
   const bump = f.bump();
   await saving.promise;
@@ -1811,14 +2396,15 @@ test("a Computer object that dies around its bump's stop still tells the truth",
     await import("../dist/fleet/index.js");
   const f = bumpedFleet(t, FleetLifecycle);
   // What a dead object leaves: why it was about to stop, and an open meter.
-  new ComputerRuntimeUsage(fromNodeSqlite(f.database).sql, 60_000).bumping(
+  new ComputerRuntimeUsage(fromNodeSqlite(f.database).sql, 60_000).plannedStop(
     "runtime-one",
+    "made-room",
   );
   // The stop never left: the VM is seen running, so nothing made room.
   await f.fleet.observe();
-  assert.equal(f.fleet.usage.stoppedByBump(), false);
+  assert.equal(f.fleet.usage.plannedStopCause(), null);
   // The stop did leave: the VM is gone and its owner reads why.
-  f.fleet.usage.bumping("runtime-one");
+  f.fleet.usage.plannedStop("runtime-one", "made-room");
   f.runtime.running = false;
   await f.fleet.observe();
   assert.deepEqual(f.fleet.readObservedComputerState(), madeRoom);
@@ -1834,7 +2420,7 @@ test("a bump leaves a Computer another stop is already ending", async (t) => {
       await stopped.promise;
     },
   });
-  const stop = f.fleet.stop([f.backing]);
+  const stop = f.fleet.stopAll("Team suspension");
   await stopping.promise;
   assert.equal(await f.bump(), "busy");
   stopped.resolve();

@@ -1,14 +1,13 @@
 import { z } from "zod";
 import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 
-/** Reservation facts; infrastructure capacity is supplied by the host. */
+/** Reservation facts; what admits a start is the host's own rule. */
 type FleetSlotReservation =
   | Readonly<{ kind: "reserved"; token: string; runningComputers: number }>
   | Readonly<{
-      kind: "capacity";
+      /** The host's rule admits no further Computer beside the running ones. */
+      kind: "refused";
       runningComputers: number;
-      limit: number;
-      retryAfterSeconds: number;
     }>
   | Readonly<{ kind: "unavailable"; cause: unknown }>;
 
@@ -18,7 +17,6 @@ export function createFleetSlots(
     sql: WatchdogSqliteOwner["sql"];
     transactionSync: <T>(body: () => T) => T;
   }>,
-  capacity: Readonly<{ limit: number; retryAfterSeconds: number }>,
 ) {
   const { sql } = options;
   const ensure = () => {
@@ -55,23 +53,30 @@ export function createFleetSlots(
     if (row === undefined) throw new Error("Running Computer count missing");
     return z.number().int().nonnegative().parse(row.count);
   };
-  /** Capacity-only synchronous admission for a hosted cold start. */
+  const others = (computerId: string): string[] =>
+    sql
+      .exec(
+        "SELECT computer_id FROM hub_team_running_computers WHERE computer_id<>?",
+        computerId,
+      )
+      .toArray()
+      .map((row) => z.string().parse(row.computer_id));
+  /**
+   * Admit one hosted cold start. `admits` judges the other running Computers
+   * inside the transaction that takes the slot, so of two starts at once the
+   * second sees the first.
+   */
   const reserve = (
     computerId: string,
     token: string,
-    limit: number = capacity.limit,
+    admits: (running: readonly string[]) => boolean,
   ): FleetSlotReservation => {
     try {
       return options.transactionSync(() => {
         const existing = held(computerId);
         const running = count();
-        if (existing === null && running >= limit)
-          return {
-            kind: "capacity",
-            runningComputers: running,
-            limit,
-            retryAfterSeconds: capacity.retryAfterSeconds,
-          };
+        if (existing === null && !admits(others(computerId)))
+          return { kind: "refused", runningComputers: running };
         // A replay keeps its token. A new boot replaces it without taking another slot.
         sql.exec(
           `INSERT INTO hub_team_running_computers (computer_id, token) VALUES (?, ?)

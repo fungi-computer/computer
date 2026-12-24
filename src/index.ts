@@ -1,4 +1,11 @@
+import { saveTwice, stopRecordedVm } from "./saved-vm-stop.js";
 import { RuntimeRecovery } from "./runtime-recovery.js";
+import {
+  ComputerFilesNotStoredError,
+  ComputerLosesFilesError,
+  readUnsavedFiles,
+  requireAgreedLoss,
+} from "./unsaved-files.js";
 import {
   withWorkspaceSaveDeadline,
   WorkspaceSaveTimedOutError,
@@ -20,6 +27,12 @@ import { portPreviewFailure } from "./port-failure.js";
 import { forwardPreviewWaitingForPort } from "./preview-wait.js";
 export type { WorkspaceRuntimeResultOptions } from "@fungi.computer/cloudflare-computer";
 export { createLocalBackendReplayStore } from "./local-backend-replay.js";
+import {
+  holdsStoredFile,
+  storedFileAt,
+  storedFileSchema,
+  type StoredFile,
+} from "./stored-file.js";
 import { computerInternetAccess } from "./internet-access.js";
 import {
   createComputerVaultReferences,
@@ -35,6 +48,7 @@ import {
   recordComputerName,
 } from "./computer-name.js";
 import {
+  currentRev,
   getWorkspace,
   SQLiteWorkspaceProvider,
   Workspace,
@@ -59,6 +73,7 @@ import {
 } from "@fungi.computer/cloudflare-computer/backends/container";
 import { DurableObject } from "cloudflare:workers";
 import type { FilesPort } from "@fungi.computer/knapsack";
+import type { ShrinkImage } from "@fungi.computer/knapsack/files-read";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { z } from "zod";
@@ -98,6 +113,7 @@ import {
   type ComputerOperationResult,
   listInputSchema,
   listOutputSchema,
+  maximumEditableTextBytes,
   maximumFileBytes,
   mkdirInputSchema,
   mkdirOutputSchema,
@@ -218,6 +234,7 @@ import {
   ownerLocalBackendDialPath,
   verifyLocalBackendDial,
 } from "./local-backend.js";
+import { LocalFolderSaves } from "./local-folder-saves.js";
 
 type ComputerExecutionLifecycle = ReturnType<
   typeof createComputerExecutionLifecycle
@@ -330,6 +347,16 @@ const isOccupied = z.lazy(() =>
 const isStorageFull = z.lazy(() =>
   z.object({ message: z.string().includes("SQLITE_FULL") }),
 );
+
+/** `source`, ended only after `before` allowed it. A refusal fails the reader. */
+function endingWith(
+  source: ReadableStream<Uint8Array>,
+  before: () => Promise<void>,
+): ReadableStream<Uint8Array> {
+  return source.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({ flush: before }),
+  );
+}
 
 /** The named refusal for a write the file store refused, or undefined for any other failure. */
 function refusedWrite(
@@ -623,8 +650,18 @@ class ContainerComputer extends ContainerComputerBase {
   readonly #rootedWorkspaces = new WeakSet<Workspace>();
   /** Parked dial-ins from attached machines; survives Workspace rebuilds. */
   readonly localConnections = new LocalBackendConnections((id) => {
-    this.state.waitUntil(this.#catchUpLocal(id));
+    const socket = this.localConnections.socket(id);
+    this.#localFolderSaves.start(
+      id,
+      () => this.localConnections.socket(id) === socket,
+    );
   });
+  readonly #localFolderSaves = new LocalFolderSaves(
+    (id) => this.#catchUpLocal(id),
+    (work) => {
+      this.state.waitUntil(work);
+    },
+  );
   /**
    * Preserves `@cloudflare/computer`'s own pull-retry capability (its
    * `retryScheduler` option) across every Workspace generation: whoever
@@ -700,6 +737,8 @@ class ContainerComputer extends ContainerComputerBase {
     options: WorkspaceContainerOptions = {},
   ) {
     assertComputerContainersEnabled(this.bindings.HOSTED_COMPUTERS);
+    if (this.state.container === undefined)
+      throw new ComputerBackendUnavailableError("no_backend");
     return new WorkspaceContainerAPI(this.state, options);
   }
 
@@ -718,7 +757,7 @@ class ContainerComputer extends ContainerComputerBase {
   }
 
   /**
-   * A machine that dials in catches up without waiting for a command. The
+   * A machine catches up when it dials in and every few seconds after. The
    * Computer wins (Levi, 2026-09-28): push the Workspace's changes first, so
    * a path changed or deleted on both sides takes the Computer's version,
    * then pull what only the folder changed. A command brackets the same way.
@@ -848,20 +887,29 @@ class ContainerComputer extends ContainerComputerBase {
     return this.#runtimeIds.get(attachedBackendId(backing));
   }
 
-  /** Save live terminal edits without booting a stopped backend. */
+  /**
+   * Save live terminal edits without booting a stopped backend. A guest that
+   * fails to store some files still saves the others, but the save has failed:
+   * whoever is about to end the runtime must not take it for a good one. Only a
+   * caller that `asksOwner` about those files itself gets past that.
+   */
   protected saveTerminalWorkspace(
     backing: HostedBacking,
     runtimeId: string,
-    holdWrites: true,
+    options: Readonly<{ holdWrites: true }>,
   ): Promise<WorkspaceWriteBarrier>;
   protected saveTerminalWorkspace(
     backing: HostedBacking,
     runtimeId?: string,
+    options?: Readonly<{ asksOwner?: boolean | undefined }>,
   ): Promise<void>;
   protected async saveTerminalWorkspace(
     backing: HostedBacking,
     runtimeId?: string,
-    holdWrites = false,
+    {
+      holdWrites = false,
+      asksOwner = false,
+    }: Readonly<{ holdWrites?: boolean; asksOwner?: boolean | undefined }> = {},
   ): Promise<WorkspaceWriteBarrier | void> {
     const id = attachedBackendId(backing);
     // Fleet retains the platform generation across DO reconstruction; the
@@ -898,7 +946,7 @@ class ContainerComputer extends ContainerComputerBase {
         };
         const workspace = await this.readyWorkspace();
         signal.throwIfAborted();
-        await workspace.push(id);
+        await workspace.push(id, { signal });
         signal.throwIfAborted();
         if (holdWrites) {
           const held = await workspace.blockWrites(id, signal);
@@ -908,12 +956,17 @@ class ContainerComputer extends ContainerComputerBase {
           }
           writeBarrier = held;
         }
-        await workspace.pull(id, { flushOpenFiles: true });
+        await workspace.pull(id, { flushOpenFiles: true, signal });
         signal.throwIfAborted();
-        new RuntimeRecovery(this.state.storage).saved(
-          backing,
-          current.runtimeId,
-        );
+        const recovery = new RuntimeRecovery(this.state.storage);
+        const left = recovery.unsavedFiles(id);
+        if (
+          !asksOwner &&
+          left?.runtimeId === current.runtimeId &&
+          left.files.failed !== undefined
+        )
+          throw new ComputerFilesNotStoredError(left.files.failed);
+        recovery.saved(backing, current.runtimeId);
         return writeBarrier;
       });
     } catch (cause) {
@@ -1099,6 +1152,26 @@ class ContainerComputer extends ContainerComputerBase {
         },
         backends,
         retryScheduler: this.#pullPending.scheduler,
+        onPulled: ({ backend, runtimeId, unsavedFiles, unplacedFiles }) => {
+          // A member's own machine keeps its files whatever happens here.
+          if (
+            !attached.some(
+              (candidate) =>
+                candidate.kind !== "local" &&
+                attachedBackendId(candidate) === backend,
+            )
+          )
+            return;
+          const owner = runtimeId ?? this.#runtimeIds.get(backend);
+          if (owner === undefined) return;
+          const recovery = new RuntimeRecovery(this.state.storage);
+          recovery.leftUnsaved(backend, owner, readUnsavedFiles(unsavedFiles));
+          recovery.leftUnplaced(
+            backend,
+            owner,
+            readUnsavedFiles(unplacedFiles),
+          );
+        },
       }),
     };
     this.localConnections.retain(
@@ -1178,7 +1251,11 @@ class ContainerComputer extends ContainerComputerBase {
 
 /** Restart cannot discard the runtime when its required save fails. */
 class ComputerRestartSaveFailedError extends Error {
-  constructor(cause: unknown) {
+  constructor(
+    cause: unknown,
+    /** When the files were last confirmed saved, or null if never. */
+    readonly lastSavedAt: number | null,
+  ) {
     const reason =
       cause instanceof Error ? cause.message : "internal save error";
     super(
@@ -1190,6 +1267,18 @@ class ComputerRestartSaveFailedError extends Error {
     this.name = "ComputerRestartSaveFailedError";
   }
 }
+
+/** What the owner agreed to lose, each only after a Restart was refused for it. */
+export type ComputerRestartOptions = Readonly<{
+  /** Every change since the last save. */
+  withoutSaving?: boolean | undefined;
+  /** The files named by the refusal that carried this confirmation. */
+  losingFiles?: string | undefined;
+  /** After a `repeated` refusal: and anything else that cannot be saved. */
+  losingOthers?: boolean | undefined;
+  /** Whoever asked cannot answer, so a refusal keeps a person's own question. */
+  unanswerable?: boolean | undefined;
+}>;
 
 /** One upstream Cloudflare Workspace that advertises and runs its capabilities. */
 export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
@@ -1265,8 +1354,8 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     void this.#executions;
   }
 
-  /** The fleet stopped this backend to make room; its running commands ended with it. */
-  protected endedByBump(backendId: string): void {
+  /** Fungi stopped this backend with its files saved; its running commands ended with it. */
+  protected endedByPlannedStop(backendId: string): void {
     this.#processes.endedByRestart(backendId);
   }
 
@@ -1294,14 +1383,20 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     backendId = this.hostedRoute()?.id,
   ) {
     if (!backendId) return { runtimeId };
-    const reason = new RuntimeRecovery(this.state.storage).reason(
-      backendId,
-      runtimeId,
-    );
+    const recovery = new RuntimeRecovery(this.state.storage);
+    const reason = recovery.reason(backendId, runtimeId);
+    const unsaved = recovery.unsavedFiles(backendId);
+    const current =
+      unsaved?.runtimeId === runtimeId
+        ? {
+            runtimeId,
+            unsavedFiles: unsaved.files,
+          }
+        : { runtimeId };
     const result =
       (await this.unresponsiveRuntime(backendId)) === runtimeId
-        ? { runtimeId, unresponsive: true as const }
-        : { runtimeId };
+        ? { ...current, unresponsive: true as const }
+        : current;
     if (reason !== undefined) return { ...result, reason };
     return result;
   }
@@ -1310,10 +1405,17 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     return this.state.storage.get<string>("computer:unresponsive:" + backendId);
   }
 
-  /** Save before the admitted owner restarts the exact generation they confirmed. */
+  /**
+   * Save before the admitted owner restarts the exact generation they
+   * confirmed. `withoutSaving` gives up its changes since the last save, and is
+   * only accepted once a Restart of this same runtime was refused because that
+   * save failed. A save that leaves files behind refuses too, with their names,
+   * until the owner confirms that list.
+   */
   protected async discardHostedRuntime(
     authority: ComputerGrant,
     runtimeId: string,
+    options: ComputerRestartOptions = {},
   ) {
     const computerId = this.computerName();
     if (computerId === undefined) throw new FleetGrantRefused();
@@ -1330,26 +1432,43 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     assertAuthority();
     const route = this.hostedRoute();
     if (!route || !runtimeId) return false;
+    const recovery = new RuntimeRecovery(this.state.storage);
+    const withoutSaving = options.withoutSaving === true;
+    if (withoutSaving && !recovery.restartRefused(route.backing, runtimeId))
+      return false;
+    const refused = (cause: unknown) => {
+      recovery.refuseRestart(route.backing, runtimeId);
+      return new ComputerRestartSaveFailedError(
+        cause,
+        recovery.lastSavedAt(route.backing),
+      );
+    };
+    // The container host saves behind a write barrier the guest holds.
     const saveWorkspace = async (savingRuntimeId: string) => {
+      if (withoutSaving)
+        return {
+          assertHeld: assertAuthority,
+          [Symbol.dispose]: () => undefined,
+        };
       let checkpoint: WorkspaceWriteBarrier;
       try {
         checkpoint = await this.saveTerminalWorkspace(
           route.backing,
           savingRuntimeId,
-          true,
+          { holdWrites: true },
         );
       } catch (cause) {
-        throw new ComputerRestartSaveFailedError(cause);
+        throw refused(cause);
       }
       try {
         assertAuthority();
         return {
           assertHeld() {
+            assertAuthority();
             try {
-              assertAuthority();
               checkpoint.assertHeld();
             } catch (cause) {
-              throw new ComputerRestartSaveFailedError(cause);
+              throw refused(cause);
             }
           },
           [Symbol.dispose]() {
@@ -1390,68 +1509,74 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       (await this.unresponsiveRuntime(route.id)) !== runtimeId
     )
       return false;
-    // VM Restart has its own generation fence; the container host owns its
-    // save gate so cold retries and other callers cannot bypass it.
-    const checkpoint =
-      route.backing.kind === "on-box-vm" && current.healthy
-        ? await saveWorkspace(runtimeId)
-        : undefined;
-    const recovery = new RuntimeRecovery(this.state.storage);
-    let stopped = false;
-    try {
+    if (host.kind === "container") {
+      // The container host owns its save gate, so no caller can bypass it.
       assertAuthority();
-      // Record intent before the host can expose the stop to a concurrent wake.
-      // A refused fence rolls it back; no successful save is invented for cold guests.
-      if (host.kind === "vm")
-        recovery.recordStop(
-          route.backing,
-          runtimeId,
-          current.healthy ? "saved" : "never-healthy",
-          "owner restart",
-        );
-      const discarded =
-        host.kind === "vm"
-          ? await host.value.discardForRestart(
-              runtimeId,
-              () => {
-                assertAuthority();
-                checkpoint?.assertHeld();
-              },
-              !current.healthy,
-            )
-          : await host.value.discardForRestart(runtimeId);
-      if (!discarded) {
-        if (host.kind === "vm")
-          recovery.recordStop(
-            route.backing,
-            runtimeId,
-            "save-failed",
-            "owner restart",
+      if (!(await host.value.discardForRestart(runtimeId))) return false;
+    } else {
+      // The guest kernel cannot pause writes, so a VM saves like any other
+      // planned stop: twice, then a stop fenced to this runtime.
+      if (current.healthy && !withoutSaving)
+        try {
+          await saveTwice(
+            () =>
+              this.saveTerminalWorkspace(route.backing, runtimeId, {
+                asksOwner: true,
+              }),
+            assertAuthority,
           );
-        return false;
-      }
-      stopped = true;
-      this.#processes.endedByRestart(route.id);
-      await this.workspace().close();
-      return true;
-    } catch (cause) {
-      if (host.kind === "vm" && !stopped)
-        recovery.recordStop(
-          route.backing,
-          runtimeId,
-          "save-failed",
-          "owner restart",
+        } catch (cause) {
+          if (cause instanceof FleetGrantRefused) throw cause;
+          // Another runtime took its place meanwhile: nothing of it was asked.
+          const now = await host.value.status();
+          if (now.running && now.runtimeId !== runtimeId) return false;
+          throw refused(cause);
+        }
+      if (current.healthy && !withoutSaving)
+        await requireAgreedLoss(
+          recovery,
+          { backendId: route.id, runtimeId },
+          "Restart",
+          options,
         );
-      throw cause;
-    } finally {
-      checkpoint?.[Symbol.dispose]();
+      let outcome: "saved" | "never-healthy" | "unsaved-by-choice" = "saved";
+      if (!current.healthy) outcome = "never-healthy";
+      else if (withoutSaving) outcome = "unsaved-by-choice";
+      const stopped = await stopRecordedVm({
+        host: host.value,
+        recovery,
+        transaction: (change) => {
+          this.state.storage.transactionSync(change);
+        },
+        backing: route.backing,
+        runtimeId,
+        outcome,
+        beforeStop: assertAuthority,
+      });
+      if (!stopped) return false;
     }
+    this.#processes.endedByRestart(route.id);
+    await this.workspace().close();
+    return true;
   }
 
   /** Preserve a refused probe through a failed save as well as a failed Start. */
   protected unresponsiveComputer(cause: unknown) {
     if (cause instanceof ComputerRestartSaveFailedError)
-      return { error: "save_failed" as const, message: cause.message };
+      return {
+        error: "save_failed" as const,
+        message: cause.message,
+        lastSavedAt: cause.lastSavedAt,
+      };
+    if (cause instanceof ComputerLosesFilesError)
+      return {
+        error: "unsaved_files" as const,
+        message: cause.message,
+        runtimeId: cause.runtimeId,
+        unsavedFiles: cause.unsavedFiles,
+        confirmation: cause.confirmation,
+        repeated: cause.repeated,
+      };
     const error =
       cause instanceof Error && cause.name === "ComputerSaveFailedError"
         ? cause.cause
@@ -1930,6 +2055,19 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     return this.listPortsAfterAcceptance(() => undefined);
   }
 
+  /**
+   * The number that rises with every change to the saved files, whoever made
+   * it. Read from the Workspace alone: it never reaches a running guest, so
+   * asking often neither wakes a Computer nor keeps one awake.
+   */
+  protected async fileRevisionAfterAcceptance(
+    accept: () => void,
+  ): Promise<number> {
+    const workspace = await this.readyWorkspace();
+    accept();
+    return currentRev(workspace.fs.db);
+  }
+
   /** Host checks current authority before returning the admitted port set. */
   protected listPortsAfterAcceptance(
     accept: () => void,
@@ -2244,6 +2382,39 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     });
   }
 
+  /**
+   * The identity of the file at `path` while it holds exactly the bytes behind
+   * `sha256`; null for another file or none. Sees what a running guest holds.
+   */
+  async storedFileAt(
+    input: Readonly<{ path: string; sha256: string }>,
+  ): Promise<StoredFile | null> {
+    await this.prepareFiles();
+    return this.#withBinaryFile(async () => {
+      const workspace = await this.readyWorkspace();
+      await this.#syncRunningHosted("pull");
+      try {
+        return storedFileAt(
+          new SQLiteWorkspaceProvider(workspace.fs.db),
+          workspace.fs.db,
+          { ...input, path: agentWorkspacePath(input.path) },
+        );
+      } catch (cause) {
+        if (isMissing.safeParse(cause).success) return null;
+        throw cause;
+      }
+    });
+  }
+
+  /**
+   * Whether that file is still in the Workspace, under any name. Reads the
+   * saved Workspace only: it never waits for, asks or starts a guest.
+   */
+  async holdsStoredFile(file: StoredFile): Promise<boolean> {
+    const workspace = await this.readyWorkspace();
+    return holdsStoredFile(workspace.fs.db, storedFileSchema.parse(file));
+  }
+
   /** Resource hosts may accept authority after the file queue and Workspace are ready. */
   protected async readFileAfterAcceptance(
     input: ComputerFileByteReadInput,
@@ -2325,7 +2496,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
 
   /**
    * Resource hosts may accept authority after the file queue and Workspace are
-   * ready. An `exclusive` write reads its body, then pulls every attached
+   * ready. An `exclusive` write stages its body, then pulls every attached
    * guest and refuses as `unsynced` when one cannot be read; the Workspace
    * checks the path again in the transaction that commits the file.
    */
@@ -2339,13 +2510,15 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     await this.#withBinaryFile(async () => {
       const workspace = await this.readyWorkspace();
       accept();
-      // A create reads its (host-bounded) body before it looks: an attached
-      // machine could otherwise write the name while the body streams.
+      // A create looks once its whole body has arrived: an attached machine
+      // could otherwise write the name while the body streams.
       const body = exclusive
-        ? new Uint8Array(await new Response(content).arrayBuffer())
+        ? endingWith(content, async () => {
+            const unread = await this.#pullAttached("create");
+            if (unread !== null)
+              throw new ComputerFileWriteError("unsynced", unread);
+          })
         : content;
-      const unread = exclusive ? await this.#pullAttached("create") : null;
-      if (unread !== null) throw new ComputerFileWriteError("unsynced", unread);
       try {
         await workspace.fs.writeFile(path, body, { exclusive });
       } catch (cause) {
@@ -3306,26 +3479,29 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     const unread = await this.#pullAttached("save");
     if (unread !== null) throw new ComputerFileWriteError("unsynced", unread);
     const provider = new SQLiteWorkspaceProvider(workspace.fs.db);
+    const replaced = {
+      path: replacement.path,
+      bytes: utf8.encode(replacement.content).byteLength,
+    };
     const commit = () =>
       this.state.storage.transactionSync(() => {
         accept();
         if (replacement.expectedContent === null) {
           if (workspaceFileExists(provider, replacement.path))
             throw new ComputerFileConflict();
-        } else if (
-          readBoundedWorkspaceText(
+        } else {
+          const current = readBoundedWorkspaceText(
             provider,
             replacement.path,
-            maximumFileBytes,
-          ) !== replacement.expectedContent
-        ) {
-          throw new ComputerFileConflict();
+            maximumEditableTextBytes,
+          );
+          // A caller that lost the reply saves again: the file already holds it.
+          if (current === replacement.content) return replaced;
+          if (current !== replacement.expectedContent)
+            throw new ComputerFileConflict();
         }
         provider.writeFileSync(replacement.path, replacement.content);
-        return {
-          path: replacement.path,
-          bytes: utf8.encode(replacement.content).byteLength,
-        };
+        return replaced;
       });
     let result: ComputerFileReplacementResult;
     try {
@@ -3379,6 +3555,7 @@ export {
 /** Keep each native Workspace lease inside the operation that uses it. */
 export function createComputerFilesPort(
   computer: ComputerFilesRpc | Rpc.Provider<ComputerFilesRpc>,
+  shrinkImage?: ShrinkImage,
 ): FilesPort {
   async function withFiles<A>(
     operation: (
@@ -3386,7 +3563,9 @@ export function createComputerFilesPort(
     ) => Promise<A>,
   ) {
     using workspace = await getWorkspace(computer);
-    return await operation(createWorkspaceFilesPort(workspace, computer));
+    return await operation(
+      createWorkspaceFilesPort(workspace, computer, shrinkImage),
+    );
   }
   return {
     read: (input) => withFiles((files) => files.read(input)),
@@ -3406,7 +3585,6 @@ export function createComputerFilesPort(
 export { createWorkspaceFilesPort, type WorkspaceFilesOwner } from "./files.js";
 export {
   ComputerOperationConflictError,
-  ComputerOperationLimitError,
   ComputerRequestInvalidError,
 } from "./operation-record.js";
 

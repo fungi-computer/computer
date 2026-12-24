@@ -16,17 +16,17 @@ try {
     });
   const tooLong = await execute({
     command: "true",
-    timeoutMs: 45_001,
+    timeoutMs: 90_001,
     requestId: mintComputerRequestId(),
   });
   assert.equal(
     tooLong.status,
     400,
-    "App execution must refuse more than 45 seconds at native owner",
+    "App execution must refuse more than 90 seconds at native owner",
   );
   const input = {
     command: "printf app-native-ok",
-    timeoutMs: 45_000,
+    timeoutMs: 90_000,
     requestId: mintComputerRequestId(),
   };
   const first = await execute(input);
@@ -59,7 +59,7 @@ try {
   const cancellationId = mintComputerRequestId();
   const cancelledInput = {
     command: "sleep 2; printf orphan > /workspace/app-method-orphan.txt",
-    timeoutMs: 45_000,
+    timeoutMs: 90_000,
     requestId: cancellationId,
   };
   const cancelled = await execute(

@@ -12,11 +12,15 @@ import {
 export const operationRetentionMs = 7 * 24 * 60 * 60 * 1_000;
 /** Command output may contain secrets, so it is cleared after 24 hours. */
 export const operationOutputRetentionMs = 24 * 60 * 60 * 1_000;
-/** At most this many status records are stored per Computer. */
-export const maximumOperationRecords = 500;
+/**
+ * Records kept per Computer once retries can no longer address them. It is a
+ * target for eviction, never a refusal: work inside the admission window is
+ * always recorded, however much there is.
+ */
+export const operationRecordTarget = 500;
 /**
  * A request ID is admitted as new work only when its UUIDv7 time is within this
- * distance of the owner's clock. Records stay protected from capacity eviction
+ * distance of the owner's clock. Records stay protected from eviction
  * until both their acceptance time and their ID time are older than the window,
  * so a missing in-window ID was never admitted and an out-of-window ID expires.
  */
@@ -26,15 +30,6 @@ export class ComputerOperationConflictError extends Error {
   constructor() {
     super("Computer request ID is already bound to another operation");
     this.name = "ComputerOperationConflictError";
-  }
-}
-
-export class ComputerOperationLimitError extends Error {
-  constructor() {
-    super(
-      "Computer operation record capacity is occupied by recent or active work",
-    );
-    this.name = "ComputerOperationLimitError";
   }
 }
 
@@ -68,6 +63,12 @@ const reopenedCause =
 /** The embedded UUIDv7 millisecond time; the ID is already Zod-validated. */
 function requestIdTime(requestId: ComputerRequestId): number {
   return Number.parseInt(requestId.replaceAll("-", "").slice(0, 12), 16);
+}
+
+/** Sorts after every lowercase UUIDv7 made before `at`, and before the rest. */
+function requestIdPrefix(at: number): string {
+  const time = Math.max(0, at).toString(16).padStart(12, "0");
+  return `${time.slice(0, 8)}-${time.slice(8)}`;
 }
 
 /**
@@ -245,28 +246,36 @@ export class ComputerOperationRecord {
     );
   }
 
-  /** Evict the oldest terminal record that no in-window retry can address. */
+  /**
+   * Evict the oldest terminal records down to the target. A record an
+   * in-window retry can still address stays, even above the target: dropping
+   * it would let that retry run the command a second time.
+   */
   #makeRoom(now: number): void {
     const sql = this.#storage.sql;
-    const count = sql
-      .exec<{ count: number }>(
-        "SELECT COUNT(*) AS count FROM computer_operations",
-      )
-      .toArray()[0]?.count;
-    if (count === undefined) throw new ComputerOperationLimitError();
-    if (count < maximumOperationRecords) return;
+    const count =
+      sql
+        .exec<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM computer_operations",
+        )
+        .toArray()[0]?.count ?? 0;
+    const excess = count - operationRecordTarget + 1;
+    if (excess <= 0) return;
     const horizon = now - operationAdmissionWindowMs;
-    const evictable = sql
-      .exec<{ request_id: string }>(
-        "SELECT request_id FROM computer_operations WHERE status IN ('succeeded', 'failed', 'unknown') AND created_at < ? ORDER BY created_at ASC, request_id ASC",
+    const evicted = sql
+      .exec(
+        "DELETE FROM computer_operations WHERE request_id IN (SELECT request_id FROM computer_operations WHERE status IN ('succeeded', 'failed', 'unknown') AND created_at < ? AND lower(request_id) < ? ORDER BY created_at ASC, request_id ASC LIMIT ?) RETURNING request_id",
         horizon,
+        requestIdPrefix(horizon),
+        excess,
       )
-      .toArray()
-      .find(({ request_id }) => requestIdTime(request_id) < horizon);
-    if (evictable === undefined) throw new ComputerOperationLimitError();
-    sql.exec(
-      "DELETE FROM computer_operations WHERE request_id = ?",
-      evictable.request_id,
-    );
+      .toArray().length;
+    // For us, not the caller: one line each time a busy Computer fills another
+    // target's worth of records that must all be kept.
+    if (evicted === 0 && count % operationRecordTarget === 0)
+      console.warn("Computer operation records above target", {
+        count,
+        target: operationRecordTarget,
+      });
   }
 }

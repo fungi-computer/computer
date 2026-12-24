@@ -15,6 +15,10 @@ export type CommandFailure =
   | Readonly<{ kind: "not_started"; output: ComputerExecOutput }>
   | Readonly<{ kind: "unknown"; cause: string }>;
 
+const noBackendSchema = z.looseObject({
+  name: z.literal("ComputerBackendUnavailableError"),
+  code: z.literal("no_backend"),
+});
 const transportStageSchema = z.looseObject({
   stage: z.enum(["start", "egress", "health", "restart"]),
 });
@@ -83,6 +87,13 @@ export function describeCommandFailure(
         stderr:
           "The command did not start because the Computer stopped responding. Try again or ask its owner to restart it. Restart will be refused if its files cannot be saved.",
       },
+    };
+  // Its record stays "unknown", as a published Workflow already handles it.
+  if (noBackendSchema.safeParse(input.cause).success)
+    return {
+      kind: "unknown",
+      cause:
+        "The command did not start because this host has no machine for its Computers. Files stay available.",
     };
   if (input.hosted && input.stage === "dispatched") {
     if (isTransportError(input.cause)) {

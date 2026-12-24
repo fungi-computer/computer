@@ -20,17 +20,23 @@ export const computerResourceBounds = Object.freeze({
   memoryMib: computerSizes.large.memoryMib,
   diskGib: 20,
   pidsMax: 256,
-  maxRuntimeMs: 24 * 60 * 60 * 1_000,
 });
 
-/** Proofs may shorten a runtime, but no start may extend the ceiling. */
+/** The longest runtime limit a start or a proof may ask for: one day. */
+const longestRuntimeLimitMs = 24 * 60 * 60 * 1_000;
+
+/**
+ * How long one runtime may last. A Computer has no limit of its own: it runs
+ * until its owner, its idle window or its Team's credit stops it. A proof may
+ * name a short limit.
+ */
 export function boundedRuntimeMs(value) {
-  if (value === undefined) return computerResourceBounds.maxRuntimeMs;
+  if (value === undefined) return Infinity;
   return boundedInteger(
     "runtime deadline",
     Number(value),
     1_000,
-    computerResourceBounds.maxRuntimeMs,
+    longestRuntimeLimitMs,
   );
 }
 

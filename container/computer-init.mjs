@@ -53,14 +53,16 @@ const daemon = spawn(process.execPath, [computerd], {
 });
 let stopping = false;
 const maximumRuntimeMs = boundedRuntimeMs(process.env.COMPUTER_MAX_RUNTIME_MS);
-setTimeout(() => {
-  log("runtime deadline reached", { maximumRuntimeMs });
-  stopping = true;
-  services?.kill("SIGTERM");
-  terminal?.kill("SIGTERM");
-  daemon.kill("SIGTERM");
-  setTimeout(() => process.exit(0), 5_000).unref();
-}, maximumRuntimeMs).unref();
+// Without a limit there is no timer: setTimeout(Infinity) would fire at once.
+if (Number.isFinite(maximumRuntimeMs))
+  setTimeout(() => {
+    log("runtime deadline reached", { maximumRuntimeMs });
+    stopping = true;
+    services?.kill("SIGTERM");
+    terminal?.kill("SIGTERM");
+    daemon.kill("SIGTERM");
+    setTimeout(() => process.exit(0), 5_000).unref();
+  }, maximumRuntimeMs).unref();
 
 daemon.once("exit", (code, signal) => {
   log("computerd exited", { code, signal, stopping });

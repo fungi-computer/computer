@@ -169,17 +169,20 @@ const vmHostAudience = (hostId: string) => `computer-vm-host:${hostId}`;
 /** The audience this Worker's ingress door verifies. */
 const vmIngressAudience = "computer-vm-ingress";
 
+/** Why vmd itself ended a VM, when its owner is told more than "it stopped". */
+const vmExitCodeSchema = z.enum(["scratch_pool_full", "host_update_unsaved"]);
+
 const exitSchema = z.lazy(() =>
   z.strictObject({
     reason: z.string().max(1_024),
-    code: z.literal("scratch_pool_full").exactOptional(),
+    code: vmExitCodeSchema.exactOptional(),
     exitedAt: z.number().int().nonnegative(),
   }),
 );
 export const onBoxVmExitEventSchema = z.strictObject({
   runtimeId: z.string().min(1).max(128),
   reason: z.string().max(1_024),
-  code: z.literal("scratch_pool_full").exactOptional(),
+  code: vmExitCodeSchema.exactOptional(),
   exitedAt: z.number().int().nonnegative(),
 });
 export type OnBoxVmExitEvent = z.output<typeof onBoxVmExitEventSchema>;
@@ -227,8 +230,9 @@ const vmSshCertificateSchema = z.strictObject({
 export type OnBoxVmSshCertificate = z.infer<typeof vmSshCertificateSchema>;
 
 /**
- * vmd's own traffic timer is only a backstop at its maximum: ComputerDO owns
- * idle sleep, so a kept-awake VM is not stopped by the host while it is quiet.
+ * The host's longest idle window. It leaves idle sleep to ComputerDO: vmd then
+ * never ends a VM for being quiet, only one whose Computer has not asked about
+ * it for a day.
  */
 const vmHostSleepBackstopMs = 24 * 60 * 60 * 1_000;
 
@@ -256,7 +260,6 @@ type VmRequestBody =
       enableInternet: boolean;
       sleepAfterMs: number;
       expectedRuntimeId?: string;
-      coldOnly?: boolean;
       size: ComputerSize;
     }>
   | Readonly<{ host: string; workspace: WorkspaceRef }>
@@ -381,7 +384,7 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     operation: "start" | "restart",
     env: Record<string, string>,
     enableInternet: boolean,
-    restart?: { expectedRuntimeId: string; coldOnly: boolean },
+    restart?: { expectedRuntimeId: string },
   ) {
     if (this.#size === undefined)
       throw new Error("This on-box VM host was built without a Computer size");
@@ -419,19 +422,17 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     env: Record<string, string>,
     enableInternet: boolean,
     expectedRuntimeId: string,
-    coldOnly = true,
   ) {
     const current = await this.state();
     if (
       !current.running ||
       !expectedRuntimeId ||
       current.runtimeId !== expectedRuntimeId ||
-      (coldOnly && current.healthy !== false)
+      current.healthy !== false
     )
       throw new Error("The Computer changed before restart. Try again.");
     return this.#boot("restart", env, enableInternet, {
       expectedRuntimeId,
-      coldOnly,
     });
   }
 
@@ -580,26 +581,37 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
 
 const ingressPath = /^\/__computer-vm\/([0-9a-f]{64})(\/.*)$/;
 const egressUrlSchema = z.url({ protocol: /^https?$/ });
+/** What vmd itself says about its VM, never a guest: a signed body, once. */
+const hostNotices: ReadonlySet<string> = new Set(["/exited", "/save-stop"]);
+/** One replay history for a VM's guest traffic and one for its host's notices. */
+const historiesPerVm = 2;
 /** Slots one host's vmd can place (`maxSlots` in the celld VM instances). */
 const vmSlotsPerHost = 16_000;
 
 const ingressReplays = new Map<string, SeamReplayPartitions>();
 /**
- * Ingress replay history, one bounded partition per VM id. The id is part of
- * the signed path, so one guest's request rate fills only its own VM's
- * history and never refuses another VM on the same or another host. The
- * partition ceiling is every VM the registered hosts can place.
+ * Ingress replay history, bounded per VM id. The id is part of the signed path,
+ * so one guest's request rate fills only its own VM's history and never refuses
+ * another VM on the same or another host. What the host says about that VM has a
+ * history of its own, which no guest can reach, so a busy guest cannot keep its
+ * own save or exit out. The ceiling is every VM the registered hosts can place.
  */
-function ingressReplay(env: OnBoxVmEnv, vmId: string): SeamReplayStore {
+function ingressReplay(
+  env: OnBoxVmEnv,
+  vmId: string,
+  notice: boolean,
+): SeamReplayStore {
   const raw = env.COMPUTER_VM_HOSTS ?? "{}";
   let replays = ingressReplays.get(raw);
   if (replays === undefined) {
     replays = new SeamReplayPartitions(
-      Math.max(1, Object.keys(hostRegistry(env)).length) * vmSlotsPerHost,
+      Math.max(1, Object.keys(hostRegistry(env)).length) *
+        vmSlotsPerHost *
+        historiesPerVm,
     );
     ingressReplays.set(raw, replays);
   }
-  return replays.partition(vmId);
+  return replays.partition(notice ? `${vmId}:host` : vmId);
 }
 
 /** The Computer namespace the ingress door addresses by object id. */
@@ -626,7 +638,7 @@ export function onBoxVmIngress(
   const match = ingressPath.exec(url.pathname);
   if (match === null) return undefined;
   const [, id = "", rest = "/"] = match;
-  if (rest === "/exited") {
+  if (hostNotices.has(rest)) {
     const ingress = new Hono();
     ingress.use(
       bodyLimit({
@@ -657,7 +669,8 @@ async function ingressHost(
       request.url,
       request.headers.get(seamHeader),
       digest,
-      ingressReplay(env, vmId),
+      // Only a notice is signed over its body; everything else is guest traffic.
+      ingressReplay(env, vmId, digest !== null),
     );
   } catch (cause) {
     console.error("VM seam verification refused", cause);
@@ -716,10 +729,10 @@ async function verifiedVmIngress(
   rest: string,
   search: string,
 ): Promise<Response> {
-  const exited = rest === "/exited";
-  if (exited && request.method !== "POST")
+  const notice = hostNotices.has(rest);
+  if (notice && request.method !== "POST")
     return new Response(null, { status: 404 });
-  const digest = exited
+  const digest = notice
     ? await seamBodyDigest(await request.clone().arrayBuffer())
     : null;
   const hostId = await ingressHost(request, env, id, digest);
@@ -731,7 +744,7 @@ async function verifiedVmIngress(
   headers.delete("x-computer-vm-egress-token");
   headers.delete("x-computer-vm-egress-url");
   const target = new URL(`${rest}${search}`, "http://computer.internal");
-  if (exited) {
+  if (notice) {
     target.search = "";
   } else if (token === null) {
     const response = vmCallbackTarget(target);

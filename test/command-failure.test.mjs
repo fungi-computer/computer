@@ -176,3 +176,23 @@ test("a refused Computer probe proves that dispatch never happened", () => {
     assert.doesNotMatch(result.output.stderr, /private diagnostic/);
   }
 });
+
+test("a Computer without a machine says so in plain words", () => {
+  for (const hosted of [true, false])
+    assert.deepEqual(
+      describeCommandFailure({
+        stage: "dispatched",
+        cause: Object.assign(new Error("private diagnostic"), {
+          name: "ComputerBackendUnavailableError",
+          code: "no_backend",
+        }),
+        secrets: [],
+        hosted,
+      }),
+      {
+        kind: "unknown",
+        cause:
+          "The command did not start because this host has no machine for its Computers. Files stay available.",
+      },
+    );
+});

@@ -120,10 +120,12 @@ type FilesNamespace = Readonly<{
       FilesRpcProof,
       | "deleteRevisions"
       | "fillStorage"
+      | "holdsStoredFile"
       | "mountReadOnly"
       | "readFacts"
       | "runGuest"
       | "statFacts"
+      | "storedFileAt"
     >;
 }>;
 
@@ -143,6 +145,63 @@ export default {
             .success,
         });
       }
+    }
+    if (path === "/edit") {
+      // One Latin line per row, well past what an Agent read or write carries.
+      const before = "A line of a long note.\n".repeat(40_000);
+      const after = `${before}One more line.\n`;
+      await workspace.fs.writeFile("/long.md", before);
+      const save = (expectedContent: string, content: string) =>
+        computer
+          .replaceFileIfUnchanged({
+            path: "/long.md",
+            expectedContent,
+            content,
+          })
+          .then(
+            ({ bytes }) => ({ bytes }),
+            (error: unknown) => ({
+              refused: error instanceof Error ? error.name : "?",
+            }),
+          );
+      const saved = await save(before, after);
+      const repeated = await save(before, after);
+      const kept = (await workspace.fs.readFile("/long.md", "utf8")) === after;
+      const stale = await save(before, "someone else's edit");
+      await workspace.fs.writeFile("/long.md", "x".repeat(5 * 1024 * 1024));
+      const outgrown = await save(after, before);
+      return Response.json({
+        expected: after.length,
+        saved,
+        repeated,
+        kept,
+        stale,
+        outgrown,
+      });
+    }
+    if (path === "/ignored") {
+      await workspace.fs.mkdir("/project/.git", { recursive: true });
+      await workspace.fs.mkdir("/project/dist", { recursive: true });
+      await workspace.fs.writeFile("/project/.gitignore", "dist\n.env\n");
+      await workspace.fs.writeFile("/project/.env", "KEY=value");
+      await workspace.fs.writeFile("/project/dist/index.html", "<p>built</p>");
+      const page = z.object({
+        entries: z.array(z.object({ name: z.string() })),
+      });
+      const names = async (input: { path: string; includeIgnored?: boolean }) =>
+        page
+          .parse(await computer.call("list", input))
+          .entries.map((entry) => entry.name)
+          .sort();
+      return Response.json({
+        ordinary: await names({ path: "/project" }),
+        built: await names({ path: "/project/dist" }),
+        whole: await names({ path: "/project", includeIgnored: true }),
+        wholeBuilt: await names({
+          path: "/project/dist",
+          includeIgnored: true,
+        }),
+      });
     }
     if (path === "/unanswered") {
       const quiet = env.FILES.getByName("files-rpc-unanswered");
@@ -201,6 +260,63 @@ export default {
         kept,
         created: "ok" in created,
       });
+    }
+    if (path === "/stored-file") {
+      const at = async (name: string, content: string) => {
+        const bytes = new Uint8Array(
+          await crypto.subtle.digest(
+            "SHA-256",
+            new TextEncoder().encode(content),
+          ),
+        );
+        return await computer.storedFileAt({
+          path: name,
+          sha256: [...bytes]
+            .map((byte) => byte.toString(16).padStart(2, "0"))
+            .join(""),
+        });
+      };
+      const picture = async (name: string, content = "picture") => {
+        await workspace.fs.mkdir("/shared/Old", { recursive: true });
+        await workspace.fs.writeFile(name, content);
+        const file = await at(name, content);
+        if (file === null) throw new Error(`no identity for ${name}`);
+        return { held: () => computer.holdsStoredFile(file) };
+      };
+      const out: Record<string, boolean> = {};
+      const moved = await picture("/shared/moved.png");
+      await computer.call("move", {
+        from: "/shared/moved.png",
+        to: "/shared/Old/renamed.png",
+      });
+      out.moved = await moved.held();
+      await computer.call("move", { from: "/shared/Old", to: "/shared/New" });
+      out.folderMoved = await moved.held();
+      await workspace.fs.writeFile("/shared/New/copy.png", "picture");
+      await computer.call("remove", { path: "/shared/New/renamed.png" });
+      out.deletedWithCopy = await moved.held();
+      const folder = await picture("/shared/Old/in-folder.png");
+      await computer.call("remove", { path: "/shared/Old", recursive: true });
+      out.folderDeleted = await folder.held();
+      const again = await picture("/shared/again.png");
+      await workspace.fs.rm("/shared/again.png");
+      await workspace.fs.writeFile("/shared/again.png", "picture");
+      out.madeAgain = await again.held();
+      const replaced = await picture("/shared/replaced.png");
+      await workspace.fs.writeFile("/shared/replaced.png", "another");
+      out.replaced = await replaced.held();
+      const saved = await picture("/shared/saved.png");
+      await computer.writeFile({ path: "/shared/saved.png" }, byteStream("2"));
+      out.savedOver = await saved.held();
+      const kept = await picture("/shared/kept.png");
+      out.kept = await kept.held();
+      // Larger than one stored part, so its hash is read in parts.
+      const large = await picture("/shared/large.mp4", "v".repeat(2_500_000));
+      out.large = await large.held();
+      out.otherBytes = (await at("/shared/kept.png", "other")) !== null;
+      out.missing = (await at("/shared/none.png", "picture")) !== null;
+      out.aFolder = (await at("/shared", "picture")) !== null;
+      return Response.json(out);
     }
     if (path === "/search") {
       const files = createWorkspaceFilesPort(workspace, computer);

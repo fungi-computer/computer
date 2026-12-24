@@ -1,10 +1,14 @@
-import { guestDaemonSignalSource } from "./guest-daemon-signal.js";
+import {
+  guestDaemonMemorySource,
+  guestDaemonSignalSource,
+} from "./guest-daemon-signal.js";
 import { z } from "zod";
 import { computerCreateEnvironmentSchema } from "../src/create-environment.js";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { waitForNativeHandle } from "./native-readiness.js";
 import {
+  appComputerExecutionBudget,
   execRequestSchema,
   computerProcessIdSchema,
   processStartInputSchema,
@@ -129,6 +133,7 @@ export class ComputerDO extends NativeComputerDO {
         requireHostedRoute: () => this.requireHostedRoute(),
         containerRunning: () => this.containerRunning(route.backing),
         endedByIdleSleep: () => undefined,
+        endedByPlannedStop: () => undefined,
         hasRunningProcesses: () => false,
         vmQueuePosition: () => Promise.resolve(null),
       },
@@ -139,10 +144,13 @@ export class ComputerDO extends NativeComputerDO {
       size: this.computerSize(),
       startedAt: Date.now(),
     });
-    const outcome = await fleet.saveAndStopForBump(
-      { hostId: backing.hostId, runtimeId, deadlineAt },
-      () => undefined,
-    );
+    const outcome = await fleet.saveAndStop({
+      hostId: backing.hostId,
+      runtimeId,
+      deadlineAt,
+      cause: "made-room",
+      onlyIfIdle: false,
+    });
     return { outcome, saves };
   }
   readonly #carriagePresenters = new Map<string, string>();
@@ -1025,14 +1033,17 @@ export class ComputerDO extends NativeComputerDO {
           hostedContainerHost: (backing) => this.hostedContainerHost(backing),
           readyWorkspace: () => this.readyWorkspace(),
           workspace: () => this.workspace(),
-          syncRecycledWorkspace: (backing, runtimeId) =>
-            this.saveTerminalWorkspace(backing, runtimeId),
+          syncRecycledWorkspace: (backing, runtimeId, options) =>
+            this.saveTerminalWorkspace(backing, runtimeId, options),
           attachedBackends: () => this.attachedBackends(),
           describeBackends: () => this.describeBackends(),
           requireHostedRoute: () => this.requireHostedRoute(),
           containerRunning: (backing) => this.containerRunning(backing),
           endedByIdleSleep: (backendId) => {
             this.endedByIdleSleep(backendId);
+          },
+          endedByPlannedStop: (backendId) => {
+            this.endedByPlannedStop(backendId);
           },
           hasRunningProcesses: (backendId, since) =>
             this.hasRunningProcesses(backendId, since),
@@ -1061,7 +1072,23 @@ export class ComputerDO extends NativeComputerDO {
             .running,
         });
       }
-      return Response.json(await fleet.stopHostedComputer());
+      // Like the hosts: a body is the owner's answer to a refused Stop.
+      const body = await request.text();
+      const agreed = z
+        .strictObject({
+          runtimeId: z.string(),
+          losingFiles: z.string(),
+          losingOthers: z.literal(true).optional(),
+        })
+        .safeParse(body === "" ? null : JSON.parse(body));
+      try {
+        return Response.json(
+          await fleet.stopHostedComputer({ agreed: agreed.data }),
+        );
+      } catch (cause) {
+        // Throws again unless the cause is a question the owner is asked.
+        return Response.json(this.unresponsiveComputer(cause));
+      }
     }
     // Declared-services proofs end a runtime to prove the next wake.
     if (
@@ -1111,7 +1138,7 @@ export class ComputerDO extends NativeComputerDO {
                 throw new Error("Fixture execution acceptance refused");
             },
             appMethod || url.searchParams.has("bash") ? "bash" : "exec",
-            appMethod ? { maximumTimeMs: 45_000 } : undefined,
+            appMethod ? appComputerExecutionBudget : undefined,
             appMethod ? cancellation.signal : undefined,
           ),
         );
@@ -1189,10 +1216,19 @@ export class ComputerDO extends NativeComputerDO {
       const input = z
         .discriminatedUnion("action", [
           z.object({ action: z.literal("raw"), command: z.string() }),
-          z.object({ action: z.literal("restart"), runtimeId: z.string() }),
+          z.object({
+            action: z.literal("restart"),
+            runtimeId: z.string(),
+            withoutSaving: z.boolean().optional(),
+          }),
+          z.object({
+            action: z.literal("limit-memory"),
+            headroomMiB: z.number().int().positive().nullable(),
+          }),
           z.object({
             action: z.enum([
               "kill",
+              "freeze",
               "legacy-record",
               "save",
               "kill-during-save",
@@ -1239,22 +1275,58 @@ export class ComputerDO extends NativeComputerDO {
         const computerId = this.computerName();
         if (computerId === undefined)
           throw new Error("Proof Computer has no name");
-        const discarded = await this.discardHostedRuntime(
-          {
-            computerId,
-            actions: new Set(["start", "stop"]),
-            expiresAt: Date.now() + 60000,
-            provenance: { actor: "proof-owner" },
-          },
-          input.runtimeId,
-        );
+        let discarded: boolean;
+        try {
+          discarded = await this.discardHostedRuntime(
+            {
+              computerId,
+              actions: new Set(["start", "stop"]),
+              expiresAt: Date.now() + 60000,
+              provenance: { actor: "proof-owner" },
+            },
+            input.runtimeId,
+            { withoutSaving: input.withoutSaving },
+          );
+        } catch (cause) {
+          // Throws again unless the cause is a refusal the owner is shown.
+          return Response.json(this.unresponsiveComputer(cause));
+        }
         if (!discarded) return Response.json({ error: "runtime_changed" });
         await this.workspace().push(route.id);
+        return Response.json({ ok: true });
+      }
+      if (input.action === "limit-memory") {
+        const limit = await this.state.container?.exec([
+          "node",
+          "-e",
+          guestDaemonMemorySource(input.headroomMiB),
+        ]);
+        if (limit === undefined || (await limit.output()).exitCode !== 0)
+          throw new Error("Could not limit the proof guest daemon's memory");
         return Response.json({ ok: true });
       }
       if (input.action === "kill") {
         await kill();
         return Response.json({ ok: true });
+      }
+      if (input.action === "freeze") {
+        if (!this.state.container)
+          throw new Error("Freezing the guest daemon requires a container");
+        const { runtimeId } = await host.status();
+        if (!runtimeId) throw new Error("Nothing runs to freeze");
+        const suspend = await this.state.container.exec([
+          "node",
+          "-e",
+          guestDaemonSignalSource(19),
+        ]);
+        if ((await suspend.output()).exitCode !== 0)
+          throw new Error("Could not suspend the proof guest daemon");
+        // What a use of this frozen guest records once its connection times out.
+        await this.state.storage.put(
+          "computer:unresponsive:" + route.id,
+          runtimeId,
+        );
+        return Response.json({ runtimeId });
       }
       if (input.action === "legacy-record") {
         if (route.backing.kind !== "platform-container")

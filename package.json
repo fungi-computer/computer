@@ -1,6 +1,6 @@
 {
   "name": "@fungi.computer/computer",
-  "version": "0.26.8",
+  "version": "0.27.0",
   "author": "Levi <levi@technomancy.dev>",
   "description": "Cloudflare Computer host for one durable Fungi Computer",
   "type": "module",
@@ -51,6 +51,10 @@
       "types": "./dist/port-access.d.ts",
       "import": "./dist/port-access.js"
     },
+    "./stored-file": {
+      "types": "./dist/stored-file.d.ts",
+      "import": "./dist/stored-file.js"
+    },
     "./services": {
       "types": "./dist/services.d.ts",
       "import": "./dist/services.js"
@@ -76,15 +80,15 @@
     "assemble:image": "node scripts/assemble-image.mjs"
   },
   "dependencies": {
-    "@fungi.computer/agar": "0.49.6",
+    "@fungi.computer/agar": "0.50.0",
     "@fungi.computer/cairn": "0.1.2",
     "@fungi.computer/capnweb": "0.12.0-fungi.3",
-    "@fungi.computer/cloudflare-computer": "0.2.1-fungi.10",
-    "@fungi.computer/cordyceps": "0.5.5",
-    "@fungi.computer/knapsack": "0.6.6",
-    "@fungi.computer/seam": "0.2.31",
-    "@fungi.computer/watchdog": "0.4.4",
-    "@fungi.computer/computer-contract": "0.6.71",
+    "@fungi.computer/cloudflare-computer": "0.2.1-fungi.15",
+    "@fungi.computer/cordyceps": "0.5.6",
+    "@fungi.computer/knapsack": "0.6.7",
+    "@fungi.computer/seam": "0.2.32",
+    "@fungi.computer/watchdog": "0.4.5",
+    "@fungi.computer/computer-contract": "0.7.0",
     "effect": "4.0.2",
     "just-bash": "3.4.2",
     "zod": "4.4.3",

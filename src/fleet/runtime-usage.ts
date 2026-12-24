@@ -4,7 +4,6 @@ import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import {
   computerSizeSchema,
   hostedBackingSchema,
-  type ComputerSize,
   type ContainerRuntimeStart,
   type HostedBacking,
 } from "../computer-backends.js";
@@ -49,8 +48,10 @@ export class ComputerRuntimeUsage {
       "CREATE TABLE IF NOT EXISTS hub_computer_runtime_restart (runtime_id TEXT PRIMARY KEY) STRICT",
     );
     this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS hub_computer_runtime_bump (runtime_id TEXT PRIMARY KEY) STRICT",
+      "CREATE TABLE IF NOT EXISTS hub_computer_planned_stop (runtime_id TEXT PRIMARY KEY, cause TEXT NOT NULL) STRICT",
     );
+    // Its one cause is a column of the table above now.
+    this.sql.exec("DROP TABLE IF EXISTS hub_computer_runtime_bump");
   }
 
   /** Bind meters retained from before slot tokens, including pending final intervals. */
@@ -183,35 +184,50 @@ export class ComputerRuntimeUsage {
     );
   }
 
-  /** Written before the host is asked to stop a saved runtime to make room. */
-  bumping(runtimeId: string): void {
+  /** Written before a saved runtime is ended, so the reason survives the stop. */
+  plannedStop(runtimeId: string, cause: string): void {
     this.sql.exec(
-      "INSERT OR IGNORE INTO hub_computer_runtime_bump (runtime_id) VALUES (?)",
+      "INSERT OR REPLACE INTO hub_computer_planned_stop (runtime_id,cause) VALUES (?,?)",
+      runtimeId,
+      cause,
+    );
+  }
+
+  /** The runtime was kept, or is still running: no planned stop ended it. */
+  plannedStopWithdrawn(runtimeId: string): void {
+    this.sql.exec(
+      "DELETE FROM hub_computer_planned_stop WHERE runtime_id=?",
       runtimeId,
     );
   }
 
-  /** The runtime was kept, or is still running: nothing made room. */
-  bumpWithdrawn(runtimeId: string): void {
-    this.sql.exec(
-      "DELETE FROM hub_computer_runtime_bump WHERE runtime_id=?",
-      runtimeId,
-    );
-  }
-
-  /** Whether the last runtime was stopped to make room; the next start clears it. */
-  stoppedByBump(): boolean {
+  /** Why the last runtime was ended, when Fungi ended it; the next start clears it. */
+  plannedStopCause(): string | null {
     this.ensure();
-    return (
-      this.sql.exec("SELECT 1 FROM hub_computer_runtime_bump LIMIT 1").toArray()
-        .length > 0
-    );
+    const row = this.sql
+      .exec("SELECT cause FROM hub_computer_planned_stop LIMIT 1")
+      .toArray()[0];
+    return row === undefined ? null : z.string().parse(row.cause);
+  }
+
+  /** Running time the host has not taken a usage fact for, so nobody is billed for it yet. */
+  unmeteredMs(runtimeId: string): number {
+    this.ensure();
+    const row = this.sql
+      .exec(
+        "SELECT observed_at-MAX(delivered_at,started_at) AS unmetered FROM hub_computer_runtime_usage WHERE runtime_id=?",
+        runtimeId,
+      )
+      .toArray()[0];
+    return row === undefined
+      ? 0
+      : Math.max(0, z.number().int().parse(row.unmetered));
   }
 
   started(start: ContainerRuntimeStart): void {
     this.ensure();
     this.sql.exec(
-      "DELETE FROM hub_computer_runtime_bump WHERE runtime_id<>?",
+      "DELETE FROM hub_computer_planned_stop WHERE runtime_id<>?",
       start.runtimeId,
     );
     this.sql.exec(
@@ -298,6 +314,18 @@ export class ComputerRuntimeUsage {
       : z.number().int().nonnegative().parse(row.started_at);
   }
 
+  /** The last time a runtime is billed for having been seen running. */
+  observedAt(runtimeId: string): number | null {
+    this.ensure();
+    const row = this.sql
+      .exec(
+        "SELECT observed_at FROM hub_computer_runtime_usage WHERE runtime_id=?",
+        runtimeId,
+      )
+      .toArray()[0];
+    return row === undefined ? null : z.number().int().parse(row.observed_at);
+  }
+
   /** The last recorded activity of an open runtime; a missing record starts now. */
   lastActivity(runtimeId: string, now: number): number | null {
     this.ensure();
@@ -353,95 +381,6 @@ export class ComputerRuntimeUsage {
       }));
   }
 
-  recycleCandidates(before: number): {
-    runtimeId: string;
-    backing: HostedBacking;
-    size: ComputerSize;
-  }[] {
-    return this.sql
-      .exec(
-        "SELECT runtime_id,backing,size FROM hub_computer_runtime_usage WHERE ended=0 AND started_at<=?",
-        before,
-      )
-      .toArray()
-      .map((row) => ({
-        runtimeId: z.string().parse(row.runtime_id),
-        backing: hostedBackingSchema.parse(
-          JSON.parse(z.string().parse(row.backing)),
-        ),
-        size: computerSizeSchema.parse(row.size),
-      }));
-  }
-
-  private ensureRecycle(): void {
-    this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS hub_computer_vm_recycle (runtime_id TEXT PRIMARY KEY, backing TEXT NOT NULL, size TEXT NOT NULL CHECK (size IN ('small','default','large')), requested_at INTEGER NOT NULL) STRICT",
-    );
-  }
-
-  pendingRecycles(): {
-    runtimeId: string;
-    backing: Extract<HostedBacking, { kind: "on-box-vm" }>;
-    size: ComputerSize;
-    requestedAt: number;
-  }[] {
-    this.ensureRecycle();
-    return this.sql
-      .exec(
-        "SELECT runtime_id,backing,size,requested_at FROM hub_computer_vm_recycle",
-      )
-      .toArray()
-      .map((row) => {
-        const backing = hostedBackingSchema.parse(
-          JSON.parse(z.string().parse(row.backing)),
-        );
-        if (backing.kind !== "on-box-vm")
-          throw new Error("Invalid VM recycle backing");
-        return {
-          runtimeId: z.string().parse(row.runtime_id),
-          backing,
-          size: computerSizeSchema.parse(row.size),
-          requestedAt: z.number().parse(row.requested_at),
-        };
-      });
-  }
-
-  requestRecycle(
-    runtimeId: string,
-    backing: HostedBacking,
-    size: ComputerSize,
-    requestedAt: number,
-  ): void {
-    this.ensureRecycle();
-    this.sql.exec(
-      "INSERT INTO hub_computer_vm_recycle (runtime_id,backing,size,requested_at) VALUES (?,?,?,?)",
-      runtimeId,
-      JSON.stringify(backing),
-      size,
-      requestedAt,
-    );
-  }
-
-  finishRecycle(runtimeId: string): void {
-    this.sql.exec(
-      "DELETE FROM hub_computer_vm_recycle WHERE runtime_id=?",
-      runtimeId,
-    );
-  }
-
-  oldestVmStart(): number | null {
-    return z
-      .number()
-      .nullable()
-      .parse(
-        this.sql
-          .exec(
-            "SELECT MIN(started_at) AS started_at FROM hub_computer_runtime_usage WHERE ended=0 AND json_extract(backing,'$.kind')='on-box-vm'",
-          )
-          .toArray()[0]?.started_at ?? null,
-      );
-  }
-
   /**
    * Record a runtime observation. `at` is the end of an ended runtime, or the
    * billed-through time of a running one; checkpoints never move backward.
@@ -455,8 +394,8 @@ export class ComputerRuntimeUsage {
       );
       return;
     }
-    // Seen running after a bump that was cut off: the bump did not stop it.
-    this.bumpWithdrawn(runtimeId);
+    // Seen running after a planned stop that was cut off: it did not stop.
+    this.plannedStopWithdrawn(runtimeId);
     this.sql.exec(
       "UPDATE hub_computer_runtime_usage SET observed_at = ? WHERE runtime_id = ? AND ended = 0 AND observed_at < ? AND observed_at <= ?",
       observed.at,

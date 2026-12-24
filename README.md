@@ -114,8 +114,11 @@ exit and possible loss of unsynchronized writes are retained in Computer state
 and shown in Computers Settings, deduped for that runtime while the page is
 open. Owner Restart also works after an exit. A start command that fails while
 the guest remains running still preserves that guest until the owner confirms
-Restart. Once healthy, a guest requires a verified save before teardown. Restart
-holds new guest writes from the checkpoint through teardown.
+Restart. Once healthy, a guest requires a verified save before teardown. A
+container Restart holds new guest writes from the checkpoint through teardown.
+An on-box VM's kernel has no FUSE and cannot hold writes, so its Restart saves
+twice, the second taking what was written during the first, and then stops
+exactly that runtime.
 
 The current on-box VM uses a read-only root image and scratch inside its jail;
 the VMM exit cleanup removes that scratch disk. Its next start already boots
@@ -127,12 +130,14 @@ Workspace save survive a crash.
 Restart allows 30 seconds for its shared Workspace save. Expiry returns
 `save_failed` with “Restart cancelled: saving files timed out after 30s”,
 releases reconnect admission, and prevents a late save from proceeding to
-destruction. A guest checkpoint holds a write barrier across the snapshot and
-teardown; container and VM paths recheck it immediately before dispatching
-destruction. Failure, timeout or lost transport refuses Restart and releases the
-checkpoint. Canonical host edits remain in durable Workspace storage. Disk-shim
-guests refuse this checkpoint because external disk writers bypass the VFS
-barrier.
+destruction. A container guest's checkpoint holds a write barrier across the
+snapshot and teardown, rechecked immediately before dispatching destruction.
+Failure, timeout or lost transport refuses Restart and releases the checkpoint.
+Canonical host edits remain in durable Workspace storage. Disk-shim guests
+refuse this checkpoint because external disk writers bypass the VFS barrier.
+
+The refusal carries `lastSavedAt`. After it, and only for that same runtime, the
+owner may call Restart with `withoutSaving`, giving up the changes since then.
 
 ## Create with an environment, files and setup
 
@@ -320,9 +325,9 @@ The host consumes returned reservation/diagnostic facts and
 `ComputerRuntimeUsage.pendingFacts` interval facts; it owns credit changes,
 usage delivery, logging, and Team Git. Acknowledgment retains the existing
 runtime checkpoint identity and occurs only after delivery. Transport activity,
-idle sleep, and VM recycle sequencing retain the existing runtime behavior. The
-Hub records creation backing facts for its declared known Computers at
-initialization; the fleet never derives missing records on reads.
+and idle sleep retain the existing runtime behavior. The Hub records creation
+backing facts for its declared known Computers at initialization; the fleet
+never derives missing records on reads.
 
 The Hub projects each current resource decision into a grant for the requested
 Files or execution permission. It carries the stored decision's expiry and

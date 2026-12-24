@@ -1,5 +1,59 @@
 # @fungi.computer/computer
 
+## 0.27.0
+
+### Minor Changes
+
+- Changes since 0.26.8:
+
+  - fix(computer): count only the running Computer's own usage as unpaid
+  - fix(computer): notice a Computer whose files cannot be saved
+  - fix(oyster): say at start when a host has no machine for its computers
+  - fix(computer): shrink a large picture for the agent instead of refusing it
+  - fix(computer): say that a full disk may keep files from being saved
+  - fix(computer): end a silent connection when its machine dials again
+  - fix(hub): show an Agent's new files in Inkcap without Refresh
+  - fix(computer): save an attached folder while no command runs
+  - fix(computer): stop restarting a Computer after 23 hours
+  - fix(computer): let a paid computer run past 24 hours
+  - fix(computer): never refuse a command for the operation record's size
+  - fix(computer): keep open files and list what only the disk misses
+  - feat(hub): let credit decide how many Computers run
+  - fix(exec): let waiting App and Agent code hold a ticket, not its bytes
+  - fix(computer): forget an unanswered stop once the computer saves or runs
+  - fix(computer): claim a lost host only for a virtual machine
+  - fix(computer): never bill the hours a VM host was down
+  - fix(computer): never call a vanished runtime saved
+  - fix(computer): accept a repeated save whose reply was lost
+  - fix(sites): publish a build folder .gitignore hides and name a refused file
+  - fix(computer): save edited text files up to 4 MB
+  - fix(computer): say that a stopped Computer crashed before it is started
+  - fix(hub): end a shared print with its file and spend invites at sign-up
+  - fix(computer): end an old question about lost files once all is saved
+  - fix(computer): ask before every file an owner's stop would lose
+  - fix(computer): never report a failed save as saved
+  - fix(computer): keep the given-up reason private to its module
+  - fix(computer): check that a Computer can be saved before an update stops any
+  - fix(computer): name the files a stop or restart would lose
+  - fix(computer): run waiting planned stops one at a time
+  - fix(computer): save a Computer's files before every planned stop
+  - fix(computer): isolate timed-out saves from shared sync
+  - fix(computer): cancel timed-out workspace synchronization
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.50.0
+  - @fungi.computer/computer-contract@0.7.0
+  - @fungi.computer/cordyceps@0.5.6
+  - @fungi.computer/knapsack@0.6.7
+  - @fungi.computer/watchdog@0.4.5
+  - @fungi.computer/seam@0.2.32
+
 ## 0.26.8
 
 ### Patch Changes

@@ -153,7 +153,7 @@ test("host capacity weighs each size by its configured memory in 4 GiB units", (
   assert.equal(unitsPerDefaultVm, computerSizeUnits.default);
 });
 
-test("the VM host refuses a larger Computer and an extended runtime", () => {
+test("the VM host refuses a larger Computer, and only a proof limits its runtime", () => {
   const safe = {
     vcpus: 8,
     memMib: 16_384,
@@ -165,7 +165,8 @@ test("the VM host refuses a larger Computer and an extended runtime", () => {
     assert.throws(() =>
       boundedVmResources({ ...safe, [field]: safe[field] + 1 }),
     );
-  assert.equal(boundedRuntimeMs(undefined), 86_400_000);
+  assert.equal(boundedRuntimeMs(undefined), Infinity);
+  assert.equal(computerRuntimeExpired(0, 365 * 86_400_000, Infinity), false);
   assert.equal(boundedRuntimeMs("1000"), 1_000);
   assert.throws(() => boundedRuntimeMs("86400001"));
   assert.equal(computerRuntimeExpired(1_000, 1_999, 1_000), false);

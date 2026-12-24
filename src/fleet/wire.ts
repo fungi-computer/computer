@@ -1,3 +1,4 @@
+import { computerUnsavedFilesSchema } from "@fungi.computer/agar/computer-contracts";
 import { z } from "zod";
 import {
   computerOperationSchema,
@@ -56,6 +57,8 @@ export const computerGrantSchema = z.strictObject({
 });
 export type ComputerGrant = z.output<typeof computerGrantSchema>;
 
+/** What the last save of this runtime left out, or what its stop lost. */
+const unsavedFiles = { unsavedFiles: computerUnsavedFilesSchema };
 const runningStateSchema = z.strictObject({
   state: z.literal("running"),
   runtimeId: z.string().min(1).max(128),
@@ -77,10 +80,15 @@ const stateReason = { reason: z.string().min(1).max(1_024) };
 export const computerStateSchema = z.union([
   runningStateSchema,
   runningStateSchema.extend(stateReason),
+  runningStateSchema.extend(unsavedFiles),
+  runningStateSchema.extend({ ...stateReason, ...unsavedFiles }),
   unresponsiveStateSchema,
   unresponsiveStateSchema.extend(stateReason),
+  unresponsiveStateSchema.extend(unsavedFiles),
+  unresponsiveStateSchema.extend({ ...stateReason, ...unsavedFiles }),
   plainStateSchema,
   plainStateSchema.extend(stateReason),
+  plainStateSchema.extend({ ...stateReason, ...unsavedFiles }),
   // Released strict readers see start_failed alone; details are opt-in.
   failedStateSchema,
   failedStateSchema.extend(stateReason),

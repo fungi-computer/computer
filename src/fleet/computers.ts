@@ -6,13 +6,10 @@ import { createFleetSlots } from "./slots.js";
 import type { FleetActor, ComputerCreateRequest } from "./inventory-wire.js";
 
 /** Durable collection owner. Host decisions enter as data; projections leave in the result. */
-export function createFleetComputers(
-  owner: WatchdogSqliteOwner,
-  capacity: Readonly<{ limit: number; retryAfterSeconds: number }>,
-) {
+export function createFleetComputers(owner: WatchdogSqliteOwner) {
   const inventory = createFleetInventory(owner);
   const backing = createFleetBacking(owner);
-  const slots = createFleetSlots(owner, capacity);
+  const slots = createFleetSlots(owner);
   return {
     ensure: () => {
       owner.transactionSync(() => {

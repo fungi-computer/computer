@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers";
 /* global ReadableStream, TextEncoder, EventTarget, Event */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -611,6 +612,67 @@ test("provider preserves binary views, ranged I/O and encoded reads", async () =
   }
 });
 
+test("every completed pull tells the host what the backend left out", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  const cursor = { rev: 0, path: null };
+  const left = { paths: ["/workspace/disk.img"], total: 1 };
+  let unsavedFiles = left;
+  let unplacedFiles;
+  const pulls = [];
+  const workspace = new Workspace({
+    storage: {
+      sql: {
+        exec(query, ...bindings) {
+          const rows = db.prepare(query).all(...bindings);
+          return { toArray: () => rows };
+        },
+      },
+    },
+    onPulled: (pull) => pulls.push(pull),
+    backends: [
+      {
+        id: "vm",
+        type: "snapshot-fixture",
+        connect: async () => ({
+          sync: "remote",
+          runtimeId: "runtime-one",
+          close: async () => undefined,
+          rpc: {
+            sync: {
+              watermarks: async () => ({
+                currentRev: 0,
+                pushRev: 0,
+                fetchCursor: cursor,
+              }),
+              fetchChanges: async () => ({
+                currentCursor: cursor,
+                appliedPushCursor: cursor,
+                stream: stream([]),
+                unsavedFiles,
+                unplacedFiles,
+              }),
+            },
+            shell: {},
+          },
+        }),
+      },
+    ],
+  });
+  t.after(async () => {
+    await workspace.close();
+    db.close();
+  });
+  await workspace.pull("vm");
+  unsavedFiles = undefined;
+  unplacedFiles = left;
+  await workspace.pull("vm");
+  const pull = { backend: "vm", runtimeId: "runtime-one" };
+  assert.deepEqual(pulls, [
+    { ...pull, unsavedFiles: left, unplacedFiles: undefined },
+    { ...pull, unsavedFiles: undefined, unplacedFiles: left },
+  ]);
+});
+
 test("Workspace requests open-file confirmation only for a teardown checkpoint", async (t) => {
   const db = new DatabaseSync(":memory:");
   const requests = [];
@@ -694,3 +756,352 @@ test("Workspace requests open-file confirmation only for a teardown checkpoint",
   barrier[Symbol.dispose]();
   assert.equal(writesBlocked, false);
 });
+
+for (const [operation, stage] of [
+  ["push", "response"],
+  ["pull", "response"],
+  ["pull", "entry stream"],
+]) {
+  test(`an aborted ${operation} ${stage} releases the backend sync queue and cannot later move its cursor`, async (t) => {
+    const db = new DatabaseSync(":memory:");
+    const entered = Promise.withResolvers();
+    const hung = Promise.withResolvers();
+    const cursor = { rev: 0, path: null };
+    const fetches = [];
+    const wireSignals = [];
+    let pushed = 0;
+    let suspended = false;
+    let streamCancelled;
+    const remote = {
+      watermarks: async () => ({
+        currentRev: 0,
+        pushRev: 0,
+        fetchCursor: cursor,
+      }),
+      hasObjects: async () => [],
+      pushObjects: async () => undefined,
+      push: async (input) => {
+        pushed++;
+        if (operation === "push" && !suspended) {
+          suspended = true;
+          entered.resolve();
+          await hung.promise;
+        }
+        return {
+          rev: input.senderRev,
+          appliedPushCursor: { rev: input.senderRev, path: null },
+        };
+      },
+      fetchChanges: async (input) => {
+        wireSignals.push(Object.hasOwn(input, "signal"));
+        fetches.push(input.after);
+        if (operation === "pull" && !suspended) {
+          suspended = true;
+          if (stage === "entry stream")
+            return {
+              currentCursor: { rev: 99, path: null },
+              appliedPushCursor: cursor,
+              stream: new ReadableStream(
+                {
+                  pull() {
+                    entered.resolve();
+                  },
+                  cancel(reason) {
+                    streamCancelled = reason;
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+            };
+          entered.resolve();
+          await hung.promise;
+          return {
+            currentCursor: { rev: 99, path: null },
+            appliedPushCursor: cursor,
+            stream: stream([]),
+          };
+        }
+        return {
+          currentCursor: cursor,
+          appliedPushCursor: cursor,
+          stream: stream([]),
+        };
+      },
+    };
+    const workspace = new Workspace({
+      storage: {
+        sql: {
+          exec(query, ...bindings) {
+            const rows = db.prepare(query).all(...bindings);
+            return { toArray: () => rows };
+          },
+        },
+      },
+      backends: [
+        {
+          id: "saving",
+          type: "remote-fixture",
+          connect: async () => ({
+            runtimeId: "same-runtime",
+            sync: "remote",
+            rpc: { sync: remote, shell: {} },
+            close: async () => undefined,
+          }),
+        },
+      ],
+    });
+    t.after(async () => {
+      hung.resolve();
+      await workspace.close();
+      db.close();
+    });
+    if (operation === "push")
+      await workspace.fs.writeFile("/draft", "before timeout");
+    const controller = new globalThis.AbortController();
+    const reason = new Error("saving files timed out after 30s");
+    let firstSettled = false;
+    const first = workspace[operation]("saving", {
+      signal: controller.signal,
+    }).then(
+      () => {
+        firstSettled = true;
+        return undefined;
+      },
+      (cause) => {
+        firstSettled = true;
+        return cause;
+      },
+    );
+    await entered.promise;
+    if (operation === "push")
+      await workspace.fs.writeFile("/draft", "after timeout");
+    let queuedSettled = false;
+    const queued = workspace[operation]("saving").then(() => {
+      queuedSettled = true;
+    });
+    controller.abort(reason);
+    await new Promise((resolve) => setImmediate(resolve));
+    try {
+      assert.equal(
+        firstSettled,
+        true,
+        "the hung sync must observe its abort signal",
+      );
+      assert.equal(
+        queuedSettled,
+        true,
+        "the queued sync must run without waiting for the abandoned RPC",
+      );
+      assert.equal(await first, reason);
+      if (stage === "entry stream") assert.equal(streamCancelled, reason);
+      await queued;
+      assert.equal(
+        wireSignals.includes(true),
+        false,
+        "AbortSignal is local, never part of the RPC payload",
+      );
+      hung.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      if (operation === "push") {
+        assert.equal(await workspace.push("saving"), 0);
+        assert.equal(
+          pushed,
+          2,
+          "a late cancelled push cannot regress the saved watermark",
+        );
+      } else {
+        await workspace.pull("saving");
+        assert.equal(
+          fetches.at(-1).rev,
+          0,
+          "a late cancelled pull cannot advance the fetch cursor",
+        );
+      }
+    } finally {
+      hung.resolve();
+      await first;
+      await queued;
+    }
+  });
+}
+
+function connectingWorkspace(t, { failKill = false } = {}) {
+  class Shell extends RpcTarget {
+    killExec() {
+      return undefined;
+    }
+  }
+  const db = new DatabaseSync(":memory:");
+  const connecting = Promise.withResolvers();
+  const connectEntered = Promise.withResolvers();
+  const closing = Promise.withResolvers();
+  const closeEntered = Promise.withResolvers();
+  const pushes = [];
+  let connections = 0;
+  let closes = 0;
+  const workspace = new Workspace({
+    storage: {
+      sql: {
+        exec(query, ...bindings) {
+          const rows = db.prepare(query).all(...bindings);
+          return { toArray: () => rows };
+        },
+      },
+    },
+    observer: {
+      span(name, _attributes, run) {
+        if (name === "workspace.sync.push") pushes.push(name);
+        return run({ setAttribute: () => undefined });
+      },
+    },
+    backends: [
+      {
+        id: "shared",
+        type: "connect-custody",
+        async connect() {
+          connections++;
+          connectEntered.resolve();
+          await connecting.promise;
+          const shell = new RpcStub(new Shell());
+          const disposed = failKill && connections === 1;
+          if (disposed) shell[Symbol.dispose]();
+          return {
+            sync: "none",
+            runtimeId: "same-runtime",
+            rpc: {
+              sync: {},
+              shell,
+            },
+            async close() {
+              closes++;
+              closeEntered.resolve();
+              await closing.promise;
+              if (!disposed) shell[Symbol.dispose]();
+            },
+          };
+        },
+      },
+    ],
+  });
+  t.after(async () => {
+    connecting.resolve();
+    closing.resolve();
+    await workspace.close();
+    db.close();
+  });
+  return {
+    workspace,
+    connecting,
+    connectEntered,
+    closing,
+    closeEntered,
+    pushes,
+    connections: () => connections,
+    closes: () => closes,
+  };
+}
+
+for (const initiator of ["ready", "save"]) {
+  test(`aborting a save ${initiator === "ready" ? "joining" : "starting"} a shared connect cancels only its own wait`, async (t) => {
+    const f = connectingWorkspace(t);
+    const controller = new globalThis.AbortController();
+    const reason = new Error("saving files timed out after 30s");
+    const outcome = (promise) =>
+      promise.then(
+        () => ({ ok: true }),
+        (cause) => ({ cause }),
+      );
+    let ready;
+    let saving;
+    if (initiator === "ready") ready = outcome(f.workspace.ready("shared"));
+    else
+      saving = outcome(
+        f.workspace.push("shared", { signal: controller.signal }),
+      );
+    await f.connectEntered.promise;
+    if (initiator === "ready")
+      saving = outcome(
+        f.workspace.push("shared", { signal: controller.signal }),
+      );
+    else ready = outcome(f.workspace.ready("shared"));
+    await new Promise((resolve) => setImmediate(resolve));
+    const next = outcome(f.workspace.push("shared"));
+    controller.abort(reason);
+    try {
+      assert.deepEqual(await saving, { cause: reason });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(
+        f.pushes.length,
+        2,
+        "the next sync must leave the FIFO even while the shared connect is pending",
+      );
+      f.connecting.resolve();
+      assert.deepEqual(
+        await ready,
+        { ok: true },
+        "an unrelated ready must not inherit the save's timeout",
+      );
+      assert.deepEqual(await next, { ok: true });
+      assert.equal(
+        f.connections(),
+        1,
+        "all callers share one underlying connect",
+      );
+      assert.equal(
+        f.closes(),
+        0,
+        "a cancelled waiter must not close the shared handle",
+      );
+    } finally {
+      f.connecting.resolve();
+      f.closing.resolve();
+      await Promise.all([saving, ready, next]);
+    }
+  });
+}
+
+test(
+  "aborting during disconnect releases only the save waiter and preserves reconnection",
+  { timeout: 30_000 },
+  async (t) => {
+    const f = connectingWorkspace(t, { failKill: true });
+    f.connecting.resolve();
+    await f.workspace.ready("shared");
+    const killing = f.workspace.runtime
+      .killExec("running", { backend: "shared" })
+      .then(
+        () => ({ ok: true }),
+        (cause) => ({ cause }),
+      );
+    await f.closeEntered.promise;
+    const controller = new globalThis.AbortController();
+    const reason = new Error("saving files timed out after 30s");
+    const saving = f.workspace.push("shared", { signal: controller.signal });
+    const rejected = assert.rejects(saving, (cause) => cause === reason);
+    await new Promise((resolve) => setImmediate(resolve));
+    const next = f.workspace.push("shared");
+    controller.abort(reason);
+    try {
+      await rejected;
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(
+        f.pushes.length,
+        2,
+        "disconnect cannot retain the cancelled save's FIFO slot",
+      );
+      assert.equal(
+        f.connections(),
+        1,
+        "a waiter cannot bypass an unfinished disconnect",
+      );
+      f.closing.resolve();
+      await Promise.all([killing, next]);
+      assert.deepEqual(await killing, { ok: true });
+      assert.equal(f.connections(), 2);
+      assert.equal(f.closes(), 1);
+    } finally {
+      f.closing.resolve();
+      await Promise.allSettled([killing, next, saving]);
+    }
+  },
+);

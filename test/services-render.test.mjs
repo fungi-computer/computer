@@ -1,3 +1,4 @@
+import { hangLimitMs } from "../../../tooling/repository/scripts/test-limits.mjs";
 import {
   mockSignalCommand,
   signalProcess,
@@ -142,7 +143,7 @@ const supervise = (dir, files) => {
       const finished = spawnSync(
         finish,
         [String(exit.code ?? 256), String(number), "web", String(child.pid)],
-        { timeout: 12_000 },
+        { timeout: hangLimitMs },
       );
       assert.equal(finished.status, 0, "./finish must end within s6's limit");
       return exit;

@@ -16,6 +16,30 @@ try {
   console.log(
     "PASS Workers RPC preserves the missing stat error's ENOENT code",
   );
+  const edit = await (await globalThis.fetch(`${worker.baseUrl}/edit`)).json();
+  assert.deepEqual(edit.saved, { bytes: edit.expected });
+  assert.equal(edit.kept, true);
+  assert.deepEqual(edit.outgrown, { refused: "ComputerFileConflict" });
+  console.log(
+    "PASS a text file far larger than an Agent write saves whole, and one that outgrew the edit bound is a conflict",
+  );
+  assert.deepEqual(edit.repeated, { bytes: edit.expected });
+  assert.deepEqual(edit.stale, { refused: "ComputerFileConflict" });
+  console.log(
+    "PASS repeating a save whose reply was lost succeeds, and a stale save is still a conflict",
+  );
+  const ignored = await (
+    await globalThis.fetch(`${worker.baseUrl}/ignored`)
+  ).json();
+  assert.deepEqual(ignored, {
+    ordinary: [".gitignore"],
+    built: [],
+    whole: [".env", ".gitignore", "dist"],
+    wholeBuilt: ["index.html"],
+  });
+  console.log(
+    "PASS a listing leaves out what .gitignore hides unless asked, and never shows .git",
+  );
   const unanswered = await (
     await globalThis.fetch(`${worker.baseUrl}/unanswered`)
   ).json();
@@ -150,6 +174,26 @@ try {
   );
   console.log(
     "PASS a recursive files.remove is one revision, so sync deletes the folder before anything in it",
+  );
+  const stored = await (
+    await globalThis.fetch(`${worker.baseUrl}/stored-file`)
+  ).json();
+  assert.deepEqual(stored, {
+    moved: true,
+    folderMoved: true,
+    deletedWithCopy: false,
+    folderDeleted: false,
+    madeAgain: false,
+    replaced: false,
+    savedOver: false,
+    kept: true,
+    large: true,
+    otherBytes: false,
+    missing: false,
+    aFolder: false,
+  });
+  console.log(
+    "PASS a stored file is itself through moves, and gone once deleted, replaced or made again",
   );
   const mounted = await (
     await globalThis.fetch(`${worker.baseUrl}/remove-mounted`)

@@ -1,3 +1,4 @@
+import { hangLimitMs } from "../../../tooling/repository/scripts/test-limits.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { Buffer } from "node:buffer";
@@ -58,7 +59,7 @@ test("a signed local dial remains refused after its receiver process reopens", a
       const child = spawnSync(process.execPath, [fixture], {
         encoding: "utf8",
         input,
-        timeout: 10_000,
+        timeout: hangLimitMs,
         maxBuffer: 512 * 1024,
         env: {
           PATH: process.env.PATH,

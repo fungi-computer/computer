@@ -20,8 +20,8 @@ export const computerResourceBounds: Readonly<{
   memoryMib: number;
   diskGib: number;
   pidsMax: number;
-  maxRuntimeMs: number;
 }>;
+/** `Infinity` when no limit was asked for. */
 export function boundedRuntimeMs(value?: string | number): number;
 export function computerRuntimeExpired(
   startedAt: number,

@@ -9,12 +9,11 @@ import { v7 } from "uuid";
 import { computerRequestIdSchema } from "@fungi.computer/computer-contract";
 import {
   ComputerOperationConflictError,
-  ComputerOperationLimitError,
   ComputerOperationRecord,
   ComputerRequestInvalidError,
-  maximumOperationRecords,
   operationAdmissionWindowMs,
   operationOutputRetentionMs,
+  operationRecordTarget,
   operationRetentionMs,
 } from "../dist/operation-record.js";
 
@@ -131,7 +130,7 @@ test("a fast-clock caller cannot make correctly clocked commands expire", () => 
   const computer = owner();
   const fastId = hostId(start + 4 * minute);
   computer.execute(fastId);
-  for (let index = 1; index < maximumOperationRecords; index += 1) {
+  for (let index = 1; index < operationRecordTarget; index += 1) {
     computer.clock.now = start + index;
     computer.execute(hostId(computer.clock.now));
   }
@@ -158,17 +157,51 @@ test("a fast-clock caller cannot make correctly clocked commands expire", () => 
   assert.equal(computer.runs.at(-1), after);
 });
 
-test("capacity held by in-window records refuses new work visibly", () => {
+test("a burst above the target is admitted, and every retry in it still replays", (t) => {
+  const logged = t.mock.method(console, "warn", () => undefined);
   const computer = owner();
-  for (let index = 0; index < maximumOperationRecords; index += 1) {
+  const burst = [];
+  for (let index = 0; index < operationRecordTarget * 2 + 1; index += 1) {
     computer.clock.now = start + index;
+    burst.push(hostId(computer.clock.now));
+    assert.equal(computer.execute(burst.at(-1)).status, "succeeded");
+  }
+  for (const requestId of burst)
+    assert.equal(computer.execute(requestId).status, "succeeded");
+  assert.deepEqual(computer.runs, burst, "no retry ran a command again");
+  assert.deepEqual(
+    logged.mock.calls.map((call) => call.arguments[1].count),
+    [operationRecordTarget, operationRecordTarget * 2],
+  );
+
+  // Once the burst is older than every possible retry, one new command takes
+  // the record back to its target.
+  computer.clock.now += 6 * minute;
+  assert.equal(
+    computer.execute(hostId(computer.clock.now)).status,
+    "succeeded",
+  );
+  const kept = burst.filter(
+    (requestId) =>
+      computer.record.status(requestId, () => undefined).status !== "expired",
+  );
+  assert.deepEqual(kept, burst.slice(-(operationRecordTarget - 1)));
+});
+
+test("work still running is never evicted, however old", () => {
+  const computer = owner();
+  const running = hostId(start).toUpperCase();
+  computer.record.admit(running, "same-input", () => undefined);
+  computer.record.markRunning(running);
+  for (let index = 0; index < operationRecordTarget + 10; index += 1) {
+    computer.clock.now = start + 6 * minute + index;
     computer.execute(hostId(computer.clock.now));
   }
-  const refused = hostId(computer.clock.now);
-  assert.throws(() => computer.execute(refused), ComputerOperationLimitError);
+  computer.clock.now += 6 * minute;
+  computer.execute(hostId(computer.clock.now));
   assert.equal(
-    computer.record.status(refused, () => undefined).status,
-    "unknown",
+    computer.record.status(running, () => undefined).status,
+    "running",
   );
 });
 

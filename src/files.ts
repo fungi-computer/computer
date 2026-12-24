@@ -14,7 +14,9 @@ import {
   imageSniffBytes,
   imageTooLargeMessage,
   maximumImageBytes,
+  maximumShrinkableImageBytes,
   sniffImageMimeType,
+  type ShrinkImage,
 } from "@fungi.computer/knapsack/files-read";
 import {
   replaceOutputSchema,
@@ -125,19 +127,18 @@ export function workspaceFileExists(
   }
 }
 
-/** Read raw bounded bytes without Workspace.fs's BOM-stripping UTF-8 path. */
+/**
+ * Read raw bounded bytes without Workspace.fs's BOM-stripping UTF-8 path; null
+ * when the file is larger than the bound.
+ */
 export function readBoundedWorkspaceText(
   provider: SQLiteWorkspaceProvider,
   path: string,
   maximumBytes: number,
-): string {
+): string | null {
   const stat = provider.statSync(path);
   if (!stat.isFile()) throw new Error(`Files path is not a file: ${path}`);
-  if (stat.size > maximumBytes) {
-    throw new Error(
-      `Files path exceeds the ${String(maximumBytes)}-byte bound: ${path}`,
-    );
-  }
+  if (stat.size > maximumBytes) return null;
   return decodeUtf8(
     new Uint8Array(provider.readRangeSync(path, 0, stat.size)),
     path,
@@ -148,6 +149,7 @@ export function readBoundedWorkspaceText(
 export function createWorkspaceFilesPort(
   workspace: WorkspaceFiles,
   owner: WorkspaceFilesOwner,
+  shrinkImage?: ShrinkImage,
 ) {
   const port = {
     async read(input) {
@@ -185,10 +187,30 @@ export function createWorkspaceFilesPort(
       const mimeType =
         input.offset === 0 ? sniffImageMimeType(windowBytes) : undefined;
       if (mimeType !== undefined) {
-        if (stat.size > maximumImageBytes)
-          throw new Error(
-            imageTooLargeMessage(input.path, stat.size, maximumImageBytes),
+        if (stat.size > maximumImageBytes) {
+          const smaller =
+            stat.size > maximumShrinkableImageBytes
+              ? undefined
+              : await shrinkImage?.(
+                  await readBytes(workspace, target, 0, stat.size),
+                );
+          if (smaller === undefined)
+            throw new Error(
+              imageTooLargeMessage(
+                input.path,
+                stat.size,
+                shrinkImage === undefined
+                  ? maximumImageBytes
+                  : maximumShrinkableImageBytes,
+              ),
+            );
+          return imageReadResult(
+            input.path,
+            smaller.mimeType,
+            smaller.bytes,
+            smaller.shrunk,
           );
+        }
         return imageReadResult(
           input.path,
           mimeType,
@@ -333,6 +355,7 @@ function searchWorkspaceDirectory(
     (entry) => entry.isDirectory,
     signal,
     input.offset,
+    input.includeIgnored,
   );
 }
 
@@ -409,8 +432,11 @@ async function visibleSearch<Row extends { path: string }>(
   isDirectory: (row: Row) => boolean,
   signal?: AbortSignal,
   visibleOffset = 0,
+  includeIgnored = false,
 ): Promise<{ results: Row[]; truncated: "limit" | "scan" | null }> {
-  const rules = workspaceSearchVisibility(workspace);
+  const rules = includeIgnored
+    ? new SearchVisibility(() => Promise.resolve(undefined))
+    : workspaceSearchVisibility(workspace);
   const results: Row[] = [];
   signal?.throwIfAborted();
   const metadata = await workspace.fs.stat(root);

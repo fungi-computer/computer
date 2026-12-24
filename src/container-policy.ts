@@ -7,7 +7,11 @@ export { computerContainerSleepAfterMs } from "@fungi.computer/agar/computer-con
  * must always come first.
  */
 export const computerPlatformBackstopMs = 60 * 60 * 1_000;
-/** A kept-awake container's platform backstop: the 24 hour runtime ceiling. */
+/**
+ * A kept-awake container's platform backstop. It never ends a Computer the Hub
+ * watches: it counts only while the Durable Object is not running, and every
+ * watch wakes that object, which sets it again.
+ */
 export const computerKeepAwakeTimeoutMs = 24 * 60 * 60 * 1_000;
 
 const hostedComputersSchema = z

@@ -37,6 +37,8 @@ export class LocalBackendOfflineError extends Error {
  */
 export class LocalBackendConnections {
   readonly #sockets = new Map<string, WebSocket>();
+  /** Ends the RPC session that runs over a socket. */
+  readonly #sessions = new WeakMap<WebSocket, () => void>();
   readonly #connected: (id: string) => void;
 
   constructor(connected: (id: string) => void = () => undefined) {
@@ -65,8 +67,22 @@ export class LocalBackendConnections {
 
   close(id: string, reason: string): void {
     const socket = this.#sockets.get(id);
-    if (socket === undefined) return;
-    this.#sockets.delete(id);
+    if (socket !== undefined) this.end(id, socket, reason);
+  }
+
+  /** Remember how to end the session over `socket`. */
+  opened(socket: WebSocket, end: () => void): void {
+    this.#sessions.set(socket, end);
+  }
+
+  /**
+   * End one connection; a newer one of the same machine stays. The session ends
+   * first: a machine that went silent never answers the close, and what waits
+   * for it would hold up the next connection.
+   */
+  end(id: string, socket: WebSocket, reason: string): void {
+    if (this.#sockets.get(id) === socket) this.#sockets.delete(id);
+    this.#sessions.get(socket)?.();
     socket.close(1000, reason);
   }
 
@@ -101,6 +117,15 @@ export class LocalWorkspaceBackend implements WorkspaceBackend {
       socket.addEventListener("close", settle, { once: true });
       socket.addEventListener("error", settle, { once: true });
       session.onRpcBroken(settle);
+      this.#connections.opened(socket, () => {
+        settle();
+        try {
+          session[Symbol.dispose]();
+        } catch (cause) {
+          // The session already ended.
+          console.error("Local Computer backend operation failed", cause);
+        }
+      });
     });
     const rpc: WorkspaceRpc = {
       shell: session.shell,
@@ -122,14 +147,7 @@ export class LocalWorkspaceBackend implements WorkspaceBackend {
       sync: "remote",
       closed,
       close: () => {
-        try {
-          session[Symbol.dispose]();
-        } catch (cause) {
-          console.error("Local Computer backend operation failed", cause);
-
-          // The session already ended.
-        }
-        this.#connections.close(this.id, "Workspace closed");
+        this.#connections.end(this.id, socket, "Workspace closed");
         return Promise.resolve();
       },
     });

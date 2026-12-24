@@ -29,7 +29,11 @@ export { ComputerRuntimeUsage } from "./runtime-usage.js";
 export {
   ComputerStartDisconnectedError,
   ComputerSaveFailedError,
+  type ComputerStopAgreement,
+  type ComputerStopRequest,
 } from "./lifecycle.js";
+export { ComputerLosesFilesError } from "../unsaved-files.js";
+export { unpaidEndReason } from "../runtime-recovery.js";
 export { computerKeepAwake } from "./keep-awake.js";
 export {
   computerUsageIntervalSchema,
@@ -51,10 +55,12 @@ export {
   FleetGrantRefused,
   type FleetLifecyclePorts,
   type FleetLifecycleFact,
-  saveAndStopForBumpSchema,
-  type SaveAndStopForBumpInput,
-  type SaveAndStopForBumpResult,
+  saveAndStopSchema,
+  type SaveAndStopInput,
+  type SaveAndStopResult,
+  type PlannedStopCause,
 } from "./lifecycle.js";
+export { answerHostSaveStop } from "./host-save-stop.js";
 export { createFleetComputers } from "./computers.js";
 export {
   computerCreateEnvironmentSchema,
