@@ -194,6 +194,8 @@ export const computerBackendViewSchema = z.strictObject({
   hostId: z.string().nullable(),
   hostLabel: z.string().nullable(),
   folderLabel: z.string().nullable(),
+  /** Why this machine's folder is not being saved now; absent while it is. */
+  saveProblem: z.string().max(300).exactOptional(),
   /** Only the actor who attached a machine may detach it. */
   detachable: z.boolean(),
 });

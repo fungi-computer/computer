@@ -1345,6 +1345,35 @@ for (const mode of ["suspension", "erasure"]) {
   }
 }
 
+test("a stop that must save first keeps the runtime up until its time is over", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const refused = new Error("guest refused Workspace pull");
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    backend: { syncRecycledWorkspace: () => Promise.reject(refused) },
+  });
+  try {
+    const until = f.clock.now + 15 * minute;
+    f.fleet.takeFacts();
+    assert.deepEqual(await f.fleet.stopAll("Team suspension", until), [
+      f.backing,
+    ]);
+    assert.equal(f.runtime.running, true);
+    const facts = f.fleet.takeFacts();
+    assert.equal(
+      facts.find((fact) => fact.event === "computer_enforcement_save_retry")
+        ?.cause,
+      refused,
+    );
+    assert.ok(!facts.some((fact) => fact.kind === "reservation.release"));
+    f.clock.now = until;
+    assert.deepEqual(await f.fleet.stopAll("Team suspension", until), []);
+    assert.equal(f.runtime.running, false);
+  } finally {
+    f.database.close();
+  }
+});
+
 test("suspension stop saves the last terminal edit before destroying the runtime", async (t) => {
   const { FleetLifecycle } = await import("../dist/fleet/index.js");
   let guestFile = "last terminal edit";

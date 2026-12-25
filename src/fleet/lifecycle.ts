@@ -100,6 +100,7 @@ export type ComputerStopRequest = Readonly<{
 type RuntimeSave =
   | "required"
   | "best-effort"
+  | "none"
   | Readonly<{ asksOwner: true; request: ComputerStopRequest }>;
 
 /** The Computer a Stop was confirmed for has been replaced by a newer runtime. */
@@ -277,6 +278,8 @@ export function trackComputerResponse(
     traffic?: () => void;
     terminal?:
       (() => Readonly<{ traffic: () => void; detach: () => void }>) | undefined;
+    /** Aborts when this Computer ends its open work; both sides close with it. */
+    ended?: AbortSignal | undefined;
   }>,
 ): Response {
   const socket = response.webSocket ?? null;
@@ -289,6 +292,7 @@ export function trackComputerResponse(
     const terminal = options.terminal?.();
     let attached = terminal !== undefined;
     const detach = () => {
+      options.ended?.removeEventListener("abort", end);
       if (!attached) return;
       attached = false;
       terminal?.detach();
@@ -311,6 +315,14 @@ export function trackComputerResponse(
       if (server.readyState === WebSocket.OPEN)
         server.close(1000, "Terminal transport failed");
     };
+    const end = () => {
+      detach();
+      if (socket.readyState === WebSocket.OPEN)
+        socket.close(4403, "Computer access ended");
+      if (server.readyState === WebSocket.OPEN)
+        server.close(4403, "Computer access ended");
+    };
+    options.ended?.addEventListener("abort", end);
     socket.addEventListener(
       "message",
       (event: { data: string | ArrayBuffer }) => {
@@ -346,11 +358,25 @@ export function trackComputerResponse(
   if (reader === undefined) {
     return response;
   }
+  let end: () => void = () => undefined;
+  const settled = () => options.ended?.removeEventListener("abort", end);
   const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      end = () => {
+        settled();
+        controller.error(options.ended?.reason);
+        reader.cancel(options.ended?.reason).catch((cause: unknown) => {
+          console.error("Ended Computer response did not close", cause);
+        });
+      };
+      options.ended?.addEventListener("abort", end);
+    },
     async pull(controller) {
       try {
         const result = await reader.read();
+        if (options.ended?.aborted === true) return;
         if (result.done) {
+          settled();
           controller.close();
         } else {
           const chunk = z.instanceof(Uint8Array).parse(result.value);
@@ -358,10 +384,12 @@ export function trackComputerResponse(
           controller.enqueue(chunk);
         }
       } catch (cause) {
+        settled();
         controller.error(cause);
       }
     },
     async cancel(reason) {
+      settled();
       await reader.cancel(reason);
     },
   });
@@ -378,6 +406,8 @@ export class FleetLifecycle {
   readonly #watchMs: number;
   readonly #wakes: DurableWakes;
   #hostedOperations = 0;
+  /** Calls and connections open now; `endHostedWork` ends them all at once. */
+  #hostedWork = new AbortController();
   /** Terminal sockets open right now: a person is attached, however quiet. */
   #openSockets = 0;
   #startingHosted = 0;
@@ -587,6 +617,31 @@ export class FleetLifecycle {
       )?.runtimeId;
   }
 
+  /**
+   * Answer every open call with `cause` and close every open connection now.
+   * The runtime stays up, so its files can still be saved.
+   */
+  endHostedWork(cause: Error): void {
+    const work = this.#hostedWork;
+    this.#hostedWork = new AbortController();
+    work.abort(cause);
+  }
+
+  /** `work`, or the cause that ended this Computer's open work before it. */
+  async untilWorkEnds<T>(work: () => Promise<T>): Promise<T> {
+    const { signal } = this.#hostedWork;
+    const ended = Promise.withResolvers<never>();
+    const end = () => {
+      ended.reject(signal.reason);
+    };
+    signal.addEventListener("abort", end, { once: true });
+    try {
+      return await Promise.race([work(), ended.promise]);
+    } finally {
+      signal.removeEventListener("abort", end);
+    }
+  }
+
   /** Transport traffic advances activity; an idle open connection does not. */
   trackResponse(
     backing: HostedBacking,
@@ -595,6 +650,7 @@ export class FleetLifecycle {
   ): Response {
     let lastRecordedAt = Date.now();
     return trackComputerResponse(response, {
+      ended: this.#hostedWork.signal,
       traffic: () => {
         const now = Date.now();
         if (now - lastRecordedAt < 30_000) return;
@@ -1162,26 +1218,46 @@ export class FleetLifecycle {
     }
   }
 
-  /** Stop all known runtimes and report any still running. */
-  async stopAll(reason: string): Promise<HostedBacking[]> {
+  /**
+   * Stop all known runtimes and report any still running. Before `saveUntil` a
+   * runtime ends only once its files are saved, so the caller asks again; from
+   * then on, or without it, one last save is tried and the runtime ends.
+   */
+  async stopAll(
+    reason: string,
+    saveUntil?: number | "no-save",
+  ): Promise<HostedBacking[]> {
+    const save =
+      saveUntil === "no-save"
+        ? "none"
+        : saveUntil !== undefined && Date.now() < saveUntil
+          ? "required"
+          : "best-effort";
     this.usage.ensure();
     await this.recordOpenGuestActivity();
     const backings = this.usage.open().map(({ backing }) => backing);
     await Promise.all(
-      backings.map((backing) =>
-        this.destroyRuntime(backing, reason, "best-effort"),
-      ),
+      backings.map((backing) => this.stopOrKeep(backing, reason, save)),
     );
     if (
       this.ports.backend.state.container?.running === true &&
       backings.length === 0
     )
-      await this.destroyRuntime(
-        { kind: "platform-container" },
-        reason,
-        "best-effort",
-      );
+      await this.stopOrKeep({ kind: "platform-container" }, reason, save);
     return this.observeOpenRuntimes(false);
+  }
+  /** A runtime whose files must be saved first stays up when they are not. */
+  private async stopOrKeep(
+    backing: HostedBacking,
+    reason: string,
+    save: "required" | "best-effort" | "none",
+  ): Promise<void> {
+    try {
+      await this.destroyRuntime(backing, reason, save);
+    } catch (cause) {
+      if (!(cause instanceof ComputerSaveFailedError)) throw cause;
+      this.diagnostic("computer_enforcement_save_retry", reason, cause.cause);
+    }
   }
   /** Every save of a hosted runtime, so one that keeps failing is noticed. */
   private async saveWorkspace(
@@ -1305,7 +1381,9 @@ export class FleetLifecycle {
             attachedBackendId(row.backing) === attachedBackendId(backing),
         )?.runtimeId;
       stoppingRuntimeId = runtimeId;
-      if (save !== "best-effort") {
+      if (save === "none") {
+        // The files are about to be deleted with the Computer.
+      } else if (save !== "best-effort") {
         const owner = save === "required" ? undefined : save;
         try {
           await this.saveWorkspace(backing, runtimeId, {

@@ -24,9 +24,11 @@ import process from "node:process";
 import { fileURLToPath, URL } from "node:url";
 import { promisify } from "node:util";
 import { proofImage } from "./proof-image.mjs";
+import { ownProofContainers } from "../../../tooling/proof-containers/proof-janitor.mjs";
 
 const run = promisify(execFile);
 const image = await proofImage();
+const owner = ownProofContainers("computer-ssh");
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const pipe = fileURLToPath(new URL("ssh-websocket-pipe.mjs", import.meta.url));
 const vmId = "ab".repeat(32);
@@ -55,6 +57,7 @@ async function start(ssh) {
     await docker(
       "run",
       "-d",
+      ...owner.runLabels,
       ...(ssh === undefined ? [] : ["-v", `${ssh}:/run/fungi-vm/ssh:ro`]),
       "-p",
       "127.0.0.1::7681",

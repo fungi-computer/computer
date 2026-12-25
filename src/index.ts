@@ -234,7 +234,10 @@ import {
   ownerLocalBackendDialPath,
   verifyLocalBackendDial,
 } from "./local-backend.js";
-import { LocalFolderSaves } from "./local-folder-saves.js";
+import {
+  LocalFolderSaveError,
+  LocalFolderSaves,
+} from "./local-folder-saves.js";
 
 type ComputerExecutionLifecycle = ReturnType<
   typeof createComputerExecutionLifecycle
@@ -768,9 +771,7 @@ class ContainerComputer extends ContainerComputerBase {
       await workspace.push(id);
       await workspace.pull(id);
     } catch (error) {
-      throw new Error(`Local Computer backend ${id} catch-up failed`, {
-        cause: error,
-      });
+      throw new LocalFolderSaveError(id, error);
     }
   }
 
@@ -867,12 +868,14 @@ class ContainerComputer extends ContainerComputerBase {
 
   /** This Computer's attached backends with their live status. */
   protected describeBackends(): AttachedBackendView[] {
-    return this.attachedBackends().map((backend) =>
-      describeAttachedBackend(
+    return this.attachedBackends().map((backend) => {
+      const id = attachedBackendId(backend);
+      return describeAttachedBackend(
         backend,
-        this.localConnections.online(attachedBackendId(backend)),
-      ),
-    );
+        this.localConnections.online(id),
+        this.#localFolderSaves.problem(id),
+      );
+    });
   }
 
   /** Read live setup facts without starting a backend or reserving a slot. */

@@ -7,13 +7,16 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import process from "node:process";
+import { fileURLToPath, URL } from "node:url";
 import { promisify } from "node:util";
 import { proofImage } from "./proof-image.mjs";
+import { ownProofContainers } from "../../../tooling/proof-containers/proof-janitor.mjs";
 import { proveInstalledTools } from "./installed-tools-proof.mjs";
 import { proveServices } from "./services-container-proof.mjs";
 
 const run = promisify(execFile);
 const image = await proofImage();
+const owner = ownProofContainers("computer-terminal");
 const decoder = new TextDecoder();
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -71,6 +74,7 @@ const container = (
   await docker(
     "run",
     "-d",
+    ...owner.runLabels,
     ...(process.env.COMPUTER_PROOF_NETWORK
       ? ["--network", process.env.COMPUTER_PROOF_NETWORK]
       : []),
@@ -89,6 +93,64 @@ const container = (
     image,
   )
 ).trim();
+/**
+ * Hosted builds of npm Apps run Oyster's builder on this image's own npm. The
+ * App is one its owner made with the first published template.
+ */
+async function proveNpmAppBuild() {
+  const work = "/var/tmp/npm-app-proof";
+  const asUser = async (script, ...args) =>
+    (
+      await docker(
+        "exec",
+        "--user",
+        "fungi",
+        "--env",
+        "HOME=/workspace",
+        container,
+        "bash",
+        "-c",
+        `set -euo pipefail\n${script}`,
+        "npm-app-proof",
+        ...args,
+      )
+    ).trim();
+  const revision = await asUser(`mkdir ${work}
+cd ${work}
+npm create --yes fungi-app@0.0.422 my-app >&2
+cd my-app
+git init -q
+git add .
+git -c user.name=proof -c user.email=proof@example.invalid commit -q -m "My App"
+git rev-parse HEAD`);
+  const packageJson = await asUser(`cat ${work}/my-app/package.json`);
+  const { stdout: request } = await run(process.execPath, [
+    fileURLToPath(
+      new URL("../../oyster/test/npm-app-build-request.mjs", import.meta.url),
+    ),
+    packageJson,
+    revision,
+  ]);
+  // No Hub listens here: the builder writes its candidate, then stops at the
+  // report. A build that fails earlier leaves no manifest.
+  const manifest = await asUser(
+    `cd ${work}
+if node /opt/fungi/team-candidate-builder.mjs "$1" "$PWD/my-app" "$PWD/candidate" 2> build.log; then
+  echo "The builder reported to nobody" >&2
+  exit 1
+fi
+if ! test -f candidate/manifest.json; then
+  cat build.log >&2
+  exit 1
+fi
+test ! -e "$HOME/.cache/fungi/npm"
+cat candidate/manifest.json`,
+    request,
+  );
+  assert.equal(JSON.parse(manifest).appId, "app_npmproof");
+  await asUser(`rm -rf ${work}`);
+}
+
 async function runProof() {
   const mapped = (await docker("port", container, "7681/tcp")).trim();
   const address = mapped.split("\n")[0];
@@ -142,6 +204,7 @@ async function runProof() {
   assert.ok(!first.text.includes("PRIVILEGE_GAINED"));
   await proveInstalledTools(container);
   await proveServices(container);
+  await proveNpmAppBuild();
   type(
     first,
     "bash -c 'set -e; for tool in python3 uv go rustc cargo gh rg claude codex opencode pi; do command -v $tool >/dev/null; done; echo TOOLS_$((6*7))'\n",

@@ -83,11 +83,14 @@ export type AttachedBackendView = Readonly<{
   hostId?: string;
   hostLabel?: string;
   folderLabel?: string;
+  /** Why a machine's folder is not being saved now; absent while it is. */
+  saveProblem?: string;
 }>;
 
 export function describeAttachedBackend(
   backend: AttachedBackend,
   online: boolean,
+  saveProblem?: string,
 ): AttachedBackendView {
   const id = attachedBackendId(backend);
   switch (backend.kind) {
@@ -100,14 +103,17 @@ export function describeAttachedBackend(
         status: "ready",
         hostId: backend.hostId,
       };
-    case "local":
-      return {
+    case "local": {
+      const view = {
         id,
         kind: backend.kind,
-        status: online ? "online" : "offline",
         hostLabel: backend.hostLabel,
         folderLabel: backend.folderLabel,
       };
+      if (!online) return { ...view, status: "offline" };
+      if (saveProblem === undefined) return { ...view, status: "online" };
+      return { ...view, status: "online", saveProblem };
+    }
   }
 }
 

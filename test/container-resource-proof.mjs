@@ -9,9 +9,11 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { computerResourceBounds } from "../container/resource-bounds.mjs";
 import { proofImage } from "./proof-image.mjs";
+import { ownProofContainers } from "../../../tooling/proof-containers/proof-janitor.mjs";
 
 const exec = promisify(execFile);
 const image = await proofImage();
+const owner = ownProofContainers("computer-resources");
 const containers = [];
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** In the guest, every timer of an hour or more fires at once: a day passes. */
@@ -47,6 +49,7 @@ async function start(name, extra = []) {
   const id = await docker(
     "run",
     "-d",
+    ...owner.runLabels,
     "--name",
     name,
     "--cpus=1",

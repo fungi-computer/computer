@@ -7,8 +7,10 @@ import { join } from "node:path";
 import { fileURLToPath, URL } from "node:url";
 import { promisify } from "node:util";
 import { proveServices } from "./services-container-proof.mjs";
+import { ownProofContainers } from "../../../tooling/proof-containers/proof-janitor.mjs";
 
 const run = promisify(execFile);
+const owner = ownProofContainers("computer-services");
 const container = `fungi-services-proof-${String(Date.now())}`;
 const image = container;
 const scratch = await mkdtemp(join(tmpdir(), "services-proof-"));
@@ -55,7 +57,14 @@ try {
   await run("docker", ["build", "-q", "-t", image, scratch], {
     timeout: 600_000,
   });
-  await run("docker", ["run", "-d", "--name", container, image]);
+  await run("docker", [
+    "run",
+    "-d",
+    ...owner.runLabels,
+    "--name",
+    container,
+    image,
+  ]);
   const result = await proveServices(container);
   assert.deepEqual(result, { restartedWithin: "2s" });
   log(JSON.stringify({ proof: "computer-services", ok: true, ...result }));

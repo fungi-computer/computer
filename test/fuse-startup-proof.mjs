@@ -4,15 +4,18 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import console from "node:console";
 import { proofImage } from "./proof-image.mjs";
+import { ownProofContainers } from "../../../tooling/proof-containers/proof-janitor.mjs";
 
 const exec = promisify(execFile);
 const image = await proofImage();
+const owner = ownProofContainers("computer-fuse");
 async function docker(...args) {
   return (await exec("docker", args, { timeout: 30_000 })).stdout.trim();
 }
 const container = await docker(
   "run",
   "-d",
+  ...owner.runLabels,
   "--device",
   "/dev/fuse",
   "--cap-add",

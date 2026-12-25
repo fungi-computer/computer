@@ -1,5 +1,27 @@
 # @fungi.computer/computer
 
+## 0.28.0
+
+### Minor Changes
+
+- Changes since 0.27.0:
+
+  - fix(deps): update undici, the MCP server, Wrangler, semver and smol-toml
+  - fix(hub): end a deleted team's computers without saving them
+  - feat(hub): say why an attached folder is not being saved
+  - fix(hub): save a suspended team's computers before they end
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.51.0
+  - @fungi.computer/knapsack@0.6.8
+  - @fungi.computer/watchdog@0.5.0
+  - @fungi.computer/seam@0.2.33
+  - @fungi.computer/computer-contract@0.7.1
+
 ## 0.27.0
 
 ### Minor Changes
