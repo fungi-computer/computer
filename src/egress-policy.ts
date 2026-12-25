@@ -34,14 +34,30 @@ const packageHosts = new Set([
   "pypi.org",
   "files.pythonhosted.org",
   "crates.io",
+  "index.crates.io",
   "static.crates.io",
   "proxy.golang.org",
+  "sum.golang.org",
   "deb.debian.org",
   "archive.ubuntu.com",
 ]);
 const releaseHosts = new Set([
   "objects.githubusercontent.com",
   "release-assets.githubusercontent.com",
+]);
+/**
+ * Hosts that serve more than downloads: only the folder an installer needs.
+ * Each redirect target is its own entry, since a Computer sends every next hop
+ * through this policy again.
+ */
+const downloadFolders: ReadonlyMap<string, string> = new Map([
+  // The Go toolchain; `go.dev/dl/` answers with a redirect to `dl.google.com`.
+  ["go.dev", "/dl/"],
+  ["dl.google.com", "/go/"],
+  // Go's module proxy redirects larger modules to its own storage bucket.
+  ["storage.googleapis.com", "/proxy-golang-org-prod/"],
+  // The Rust toolchain.
+  ["static.rust-lang.org", "/dist/"],
 ]);
 const anonymousRequestHeaders = [
   "accept",
@@ -203,6 +219,10 @@ export function decideComputerEgress(
   if (!isGetOrHead(request.method)) return { kind: "denied", reason: "method" };
 
   if (packageHosts.has(url.hostname) || releaseHosts.has(url.hostname))
+    return { kind: "public" };
+
+  const folder = downloadFolders.get(url.hostname);
+  if (folder !== undefined && url.pathname.startsWith(folder))
     return { kind: "public" };
 
   if (

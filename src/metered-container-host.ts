@@ -29,6 +29,11 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
     private readonly reconnectOnly?: (
       action: "start" | "restart",
     ) => Promise<{ runtimeId: string }> | undefined,
+    /** Decides whether `boot` runs while starts are paused; its answer is metered. */
+    private readonly whilePaused?: (
+      action: "start" | "restart",
+      boot: () => ReturnType<IWorkspaceContainerAPI["start"]>,
+    ) => ReturnType<IWorkspaceContainerAPI["start"]> | undefined,
   ) {
     this.#host = host;
     this.#backing = backing;
@@ -37,8 +42,11 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
     this.#environment = environment;
   }
 
-  async #report(boot: ReturnType<IWorkspaceContainerAPI["start"]>) {
-    const runtime = await boot;
+  async #report(
+    action: "start" | "restart",
+    boot: () => ReturnType<IWorkspaceContainerAPI["start"]>,
+  ) {
+    const runtime = await (this.whilePaused?.(action, boot) ?? boot());
     let start: ContainerRuntimeStart = {
       runtimeId: runtime.runtimeId,
       backing: this.#backing,
@@ -54,7 +62,7 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
   start(env: Record<string, string>, enableInternet: boolean) {
     const reconnect = this.reconnectOnly?.("start");
     if (reconnect !== undefined) return reconnect;
-    return this.#report(
+    return this.#report("start", () =>
       this.#host.start({ ...this.#environment(), ...env }, enableInternet),
     );
   }
@@ -70,7 +78,7 @@ export class MeteredContainerHost implements IWorkspaceContainerAPI {
   ) {
     const reconnect = this.reconnectOnly?.("restart");
     if (reconnect !== undefined) return reconnect;
-    return this.#report(
+    return this.#report("restart", () =>
       this.#host.restart(
         { ...this.#environment(), ...env },
         enableInternet,

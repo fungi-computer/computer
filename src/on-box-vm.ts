@@ -1,3 +1,4 @@
+import { answerWithin } from "@fungi.computer/cairn/deadline";
 import type {
   IWorkspaceContainerAPI,
   ContainerRuntimeInfo,
@@ -110,6 +111,14 @@ export function onBoxVmPlacement(
   return host === undefined ? undefined : { hostId, origin: host.origin };
 }
 
+/** The deployment names no such host: it was retired, or never registered. */
+export class OnBoxVmHostUnregisteredError extends Error {
+  constructor(hostId: string) {
+    super(`Computer VM host ${hostId} is not registered`);
+    this.name = "OnBoxVmHostUnregisteredError";
+  }
+}
+
 /** The host service refused an operation; `status` is its HTTP answer. */
 export class OnBoxVmUnavailableError extends Error {
   /** The host's typed refusal, such as `scratch_capacity`; null when it names none. */
@@ -170,7 +179,12 @@ const vmHostAudience = (hostId: string) => `computer-vm-host:${hostId}`;
 const vmIngressAudience = "computer-vm-ingress";
 
 /** Why vmd itself ended a VM, when its owner is told more than "it stopped". */
-const vmExitCodeSchema = z.enum(["scratch_pool_full", "host_update_unsaved"]);
+const vmExitCodeSchema = z.enum([
+  "scratch_pool_full",
+  "host_update_unsaved",
+  "host_out_of_memory",
+  "computer_out_of_memory",
+]);
 
 const exitSchema = z.lazy(() =>
   z.strictObject({
@@ -203,6 +217,19 @@ const vmInventorySchema = z.array(
   }),
 );
 export type OnBoxVmInventory = z.infer<typeof vmInventorySchema>;
+/**
+ * What a host runs, and how many more VMs its disk can take, both read at once.
+ * `startsLeft` is null for a host whose disk sets no number.
+ */
+export type OnBoxVmHostRoom = Readonly<{
+  vms: OnBoxVmInventory;
+  startsLeft: number | null;
+}>;
+const startsLeftSchema = z
+  .string()
+  .regex(/^\d{1,6}$/u)
+  .transform(Number)
+  .nullable();
 const vmStartSchema = z.lazy(() =>
   z.strictObject({
     runtimeId: z.string().min(1).max(128),
@@ -248,6 +275,19 @@ export class OnBoxVmTimeoutError extends Data.TaggedError(
 }> {
   override get message(): string {
     return `On-box Computer VM ${this.operation} timed out after ${String(this.timeoutMs)} ms; host outcome unknown`;
+  }
+}
+
+/** No answer reached us: the connection to the host was refused or dropped. */
+export class OnBoxVmUnreachableError extends Error {
+  constructor(
+    readonly operation: OnBoxVmOperation,
+    cause: unknown,
+  ) {
+    super(`On-box Computer VM ${operation} could not reach the host`, {
+      cause,
+    });
+    this.name = "OnBoxVmUnreachableError";
   }
 }
 
@@ -336,9 +376,23 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
       .parse(vmId);
   }
 
-  async #call<T>(
+  #call<T>(
     operation: OnBoxVmOperation,
     schema: z.ZodType<T>,
+    body?: VmRequestBody,
+    beforeSend?: () => void,
+  ): Promise<T> {
+    return this.#request(
+      operation,
+      async (response) => schema.parse(await response.json()),
+      body,
+      beforeSend,
+    );
+  }
+
+  async #request<T>(
+    operation: OnBoxVmOperation,
+    read: (response: Response) => Promise<T>,
     body?: VmRequestBody,
     beforeSend?: () => void,
   ): Promise<T> {
@@ -362,12 +416,14 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
       const response = await fetch(url, {
         ...signed,
         signal,
+      }).catch((cause: unknown) => {
+        throw new OnBoxVmUnreachableError(operation, cause);
       });
       if (!response.ok) {
         const detail = (await response.text()).slice(0, 400);
         throw new OnBoxVmUnavailableError(operation, response.status, detail);
       }
-      return schema.parse(await response.json());
+      return await read(response);
     } catch (cause) {
       if (signal.aborted)
         throw new OnBoxVmTimeoutError({
@@ -407,8 +463,18 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
   }
 
   /** Signed host-wide inventory; includes VMs outside this Hub's directory. */
-  inventory(): Promise<OnBoxVmInventory> {
-    return this.#call("inventory", vmInventorySchema);
+  async inventory(): Promise<OnBoxVmInventory> {
+    return (await this.room()).vms;
+  }
+
+  /** The inventory with the room left beside it, for whoever admits starts. */
+  room(): Promise<OnBoxVmHostRoom> {
+    return this.#request("inventory", async (response) => ({
+      vms: vmInventorySchema.parse(await response.json()),
+      startsLeft: startsLeftSchema.parse(
+        response.headers.get("x-computer-vm-starts-left"),
+      ),
+    }));
   }
 
   start(
@@ -565,7 +631,15 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
             unsignedPayload,
           ),
         );
-        return fetch(new Request(url, new Request(request, { headers })));
+        const forwarded = new Request(url, new Request(request, { headers }));
+        return answerWithin(
+          {
+            service: "The Computer's server",
+            ms: guestAnswerLimitMs,
+            signal: request.signal,
+          },
+          (signal) => fetch(forwarded, { signal }),
+        );
       },
       connect: () => {
         throw new OnBoxVmUnavailableError(
@@ -579,10 +653,17 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
   }
 }
 
+/** A server on a Computer may think for long, but not for ever. */
+const guestAnswerLimitMs = 5 * 60_000;
+
 const ingressPath = /^\/__computer-vm\/([0-9a-f]{64})(\/.*)$/;
 const egressUrlSchema = z.url({ protocol: /^https?$/ });
 /** What vmd itself says about its VM, never a guest: a signed body, once. */
-const hostNotices: ReadonlySet<string> = new Set(["/exited", "/save-stop"]);
+const hostNotices: ReadonlySet<string> = new Set([
+  "/exited",
+  "/save-stop",
+  "/trust-ending",
+]);
 /** One replay history for a VM's guest traffic and one for its host's notices. */
 const historiesPerVm = 2;
 /** Slots one host's vmd can place (`maxSlots` in the celld VM instances). */

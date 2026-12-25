@@ -36,6 +36,12 @@ export class ComputerRuntimeUsage {
       "CREATE TABLE IF NOT EXISTS hub_computer_ambiguous_slots (attempted TEXT PRIMARY KEY, previous TEXT) STRICT",
     );
     this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS hub_computer_runtime_erasing (singleton INTEGER PRIMARY KEY CHECK (singleton = 1)) STRICT",
+    );
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS hub_computer_runtime_unconfirmed (runtime_id TEXT PRIMARY KEY, backing TEXT NOT NULL) STRICT",
+    );
+    this.sql.exec(
       "CREATE TABLE IF NOT EXISTS hub_computer_runtime_exit (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, reason TEXT NOT NULL, code TEXT, exited_at INTEGER NOT NULL) STRICT",
     );
     this.sql.exec(
@@ -184,6 +190,23 @@ export class ComputerRuntimeUsage {
     );
   }
 
+  /**
+   * The Computer is being erased: every meter ends at `at`, whether or not its
+   * runtime has stopped yet, and a boot that lands later is never billed.
+   */
+  closeForErasure(at: number): void {
+    this.ensure();
+    this.sql.exec(
+      "INSERT OR IGNORE INTO hub_computer_runtime_erasing (singleton) VALUES (1)",
+    );
+    // Its meter ends here, but nothing has said the runtime did.
+    this.sql.exec(
+      "INSERT OR IGNORE INTO hub_computer_runtime_unconfirmed (runtime_id,backing) SELECT runtime_id,backing FROM hub_computer_runtime_usage WHERE ended=0",
+    );
+    for (const { runtimeId } of this.open())
+      this.observe(runtimeId, { running: false, at });
+  }
+
   /** Written before a saved runtime is ended, so the reason survives the stop. */
   plannedStop(runtimeId: string, cause: string): void {
     this.sql.exec(
@@ -235,7 +258,7 @@ export class ComputerRuntimeUsage {
       JSON.stringify(start.backing),
     );
     this.sql.exec(
-      "INSERT OR IGNORE INTO hub_computer_runtime_usage (runtime_id, backing, size, started_at, observed_at, ended) VALUES (?,?,?,?,?,0)",
+      "INSERT OR IGNORE INTO hub_computer_runtime_usage (runtime_id, backing, size, started_at, observed_at, ended) VALUES (?,?,?,?,?,(SELECT COUNT(*) FROM hub_computer_runtime_erasing))",
       start.runtimeId,
       JSON.stringify(start.backing),
       start.size,
@@ -368,10 +391,31 @@ export class ComputerRuntimeUsage {
   }
 
   open(): { runtimeId: string; backing: HostedBacking }[] {
+    return this.runtimes(
+      "SELECT runtime_id, backing FROM hub_computer_runtime_usage WHERE ended = 0 ORDER BY started_at DESC",
+    );
+  }
+
+  /** Runtimes an erasure stopped billing without seeing them end. */
+  unconfirmed(): { runtimeId: string; backing: HostedBacking }[] {
+    return this.runtimes(
+      "SELECT runtime_id, backing FROM hub_computer_runtime_unconfirmed",
+    );
+  }
+
+  /** It ended, or we have said that it was left behind. */
+  forgetUnconfirmed(runtimeId: string): void {
+    this.sql.exec(
+      "DELETE FROM hub_computer_runtime_unconfirmed WHERE runtime_id=?",
+      runtimeId,
+    );
+  }
+
+  private runtimes(
+    query: string,
+  ): { runtimeId: string; backing: HostedBacking }[] {
     return this.sql
-      .exec(
-        "SELECT runtime_id, backing FROM hub_computer_runtime_usage WHERE ended = 0 ORDER BY started_at DESC",
-      )
+      .exec(query)
       .toArray()
       .map((row) => ({
         runtimeId: z.string().parse(row.runtime_id),

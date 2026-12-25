@@ -1,5 +1,10 @@
+import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import { Option, Schema } from "effect";
-import type { AttachedBackend } from "../computer-backends.js";
+import {
+  attachedBackendId,
+  type AttachedBackend,
+} from "../computer-backends.js";
+import { RuntimeRecovery } from "../runtime-recovery.js";
 import {
   plannedStopCauseSchema,
   saveAndStopSchema,
@@ -12,6 +17,49 @@ const hostSaveStopSchema = saveAndStopSchema.omit({ hostId: true }).extend({
   cause: plannedStopCauseSchema.extract(["host-update", "runtime-limit"]),
 });
 const hostSaveStopPath = /^\/__vm\/([a-z0-9][a-z0-9-]{0,62})\/save-stop$/;
+const hostTrustEndingPath = /^\/__vm\/([a-z0-9][a-z0-9-]{0,62})\/trust-ending$/;
+const trustEndingSchema = Schema.fromJsonString(
+  Schema.Struct({
+    runtimeId: Schema.String.pipe(
+      Schema.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
+    ),
+    endsAt: Schema.NullOr(
+      Schema.Int.pipe(
+        Schema.check(Schema.isBetween({ minimum: 0, maximum: 8.64e15 })),
+      ),
+    ),
+  }),
+);
+
+/**
+ * A VM host says this Computer's runtime could not take its renewed HTTPS
+ * certificate (`endsAt` is when the last one it has ends), or with null that it
+ * since did. The owner reads it on the running Computer. Admitted as
+ * `answerHostSaveStop` is. Null when the request is something else.
+ */
+export async function answerHostTrustEnding(
+  request: Request,
+  backends: readonly AttachedBackend[],
+  storage: WatchdogSqliteOwner,
+): Promise<Response | null> {
+  const hostId = hostTrustEndingPath.exec(new URL(request.url).pathname)?.[1];
+  if (hostId === undefined) return null;
+  const backing = backends.find(
+    (each) => each.kind === "on-box-vm" && each.hostId === hostId,
+  );
+  if (request.method !== "POST" || backing === undefined)
+    return new Response(null, { status: 404 });
+  const input = Schema.decodeUnknownOption(trustEndingSchema)(
+    await request.text(),
+  );
+  if (Option.isNone(input)) return new Response(null, { status: 404 });
+  new RuntimeRecovery(storage).trustEnding(
+    attachedBackendId(backing),
+    input.value.runtimeId,
+    input.value.endsAt,
+  );
+  return new Response(null, { status: 204 });
+}
 
 /**
  * A VM host asks one of its Computers to save its files and stop. The ingress

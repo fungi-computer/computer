@@ -1,6 +1,6 @@
 {
   "name": "@fungi.computer/computer",
-  "version": "0.28.0",
+  "version": "0.29.0",
   "author": "Levi <levi@technomancy.dev>",
   "description": "Cloudflare Computer host for one durable Fungi Computer",
   "type": "module",
@@ -26,6 +26,10 @@
     "./host-config": {
       "types": "./dist/host-config.d.ts",
       "import": "./dist/host-config.js"
+    },
+    "./terminal-fence": {
+      "types": "./dist/terminal-fence.d.ts",
+      "import": "./dist/terminal-fence.js"
     },
     "./container-policy": {
       "types": "./dist/container-policy.d.ts",
@@ -80,15 +84,15 @@
     "assemble:image": "node scripts/assemble-image.mjs"
   },
   "dependencies": {
-    "@fungi.computer/agar": "0.51.0",
-    "@fungi.computer/cairn": "0.1.2",
+    "@fungi.computer/agar": "0.52.0",
+    "@fungi.computer/cairn": "0.1.3",
     "@fungi.computer/capnweb": "0.12.0-fungi.3",
-    "@fungi.computer/cloudflare-computer": "0.2.1-fungi.15",
-    "@fungi.computer/cordyceps": "0.5.6",
-    "@fungi.computer/knapsack": "0.6.8",
-    "@fungi.computer/seam": "0.2.33",
-    "@fungi.computer/watchdog": "0.5.0",
-    "@fungi.computer/computer-contract": "0.7.1",
+    "@fungi.computer/cloudflare-computer": "0.2.1-fungi.16",
+    "@fungi.computer/cordyceps": "0.5.7",
+    "@fungi.computer/knapsack": "0.6.9",
+    "@fungi.computer/seam": "0.2.34",
+    "@fungi.computer/watchdog": "0.5.1",
+    "@fungi.computer/computer-contract": "0.7.2",
     "effect": "4.0.2",
     "just-bash": "3.4.2",
     "zod": "4.4.3",

@@ -271,6 +271,10 @@ async function runProof() {
   const second = open(base, session);
   await until(second, '"type":"ready"');
   await until(second, "MARK_42");
+  assert.ok(
+    second.text.includes('"resumed":{"running":true}'),
+    "a kept shell says its job is still running",
+  );
   const replayed = [...second.text.matchAll(/TICK_(\d+)/g)].map((match) =>
     Number(match[1]),
   );
@@ -357,6 +361,7 @@ async function runProof() {
     image,
     resized: "40x120",
     replayedAfterDrop: true,
+    resumedRunning: true,
     ticksWhileDetached: lastReplayed,
     takeover: true,
     freshAfterExit: true,

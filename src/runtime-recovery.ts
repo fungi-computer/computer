@@ -12,6 +12,7 @@ import {
 } from "@fungi.computer/agar/computer-contracts";
 import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import { z } from "zod";
+import { PendingPulls } from "./pull-pending.js";
 import { SaveFailures } from "./save-failure.js";
 
 const runtimeRecoveryRow = z.object({
@@ -75,6 +76,13 @@ export class RuntimeRecovery {
   private lossRefusals() {
     this.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS computer_loss_refusals (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, confirmation TEXT NOT NULL, repeated INTEGER NOT NULL CHECK (repeated IN (0,1))) STRICT",
+    );
+    return this.storage.sql;
+  }
+
+  private trustEndings() {
+    this.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS computer_trust_ending (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, ends_at INTEGER NOT NULL) STRICT",
     );
     return this.storage.sql;
   }
@@ -158,6 +166,16 @@ export class RuntimeRecovery {
    * runtime starts.
    */
   leftUnsaved(
+    backendId: string,
+    runtimeId: string,
+    files: ComputerUnsavedFiles | null,
+  ): void {
+    // A pull reports here, so a copy that was still waiting has happened.
+    new PendingPulls(this.storage).copied(backendId, runtimeId);
+    this.recordUnsaved(backendId, runtimeId, files);
+  }
+
+  private recordUnsaved(
     backendId: string,
     runtimeId: string,
     files: ComputerUnsavedFiles | null,
@@ -381,7 +399,8 @@ export class RuntimeRecovery {
     const lost = this.unsavedFiles(id);
     const notice =
       lost === null ? null : computerUnsavedSentence("gone", lost.files);
-    this.leftUnsaved(id, start.runtimeId, null);
+    this.recordUnsaved(id, start.runtimeId, null);
+    new PendingPulls(this.storage).runtimeStarted(id, start.runtimeId);
     const reason =
       [recovered, notice].filter((part) => part !== null).join(" ") || null;
     this.storage.sql.exec(
@@ -422,7 +441,40 @@ export class RuntimeRecovery {
     } Start it to go on with the saved files.`;
   }
 
-  /** What the owner of a running Computer should know about its files. */
+  /**
+   * The host's word that this runtime could not take its renewed HTTPS
+   * certificate, and when the last one it has ends; null once it took one.
+   */
+  trustEnding(backendId: string, runtimeId: string, endsAt: number | null) {
+    if (endsAt === null)
+      this.trustEndings().exec(
+        "DELETE FROM computer_trust_ending WHERE backing=?",
+        backendId,
+      );
+    else
+      this.trustEndings().exec(
+        "INSERT OR REPLACE INTO computer_trust_ending (backing,runtime_id,ends_at) VALUES (?,?,?)",
+        backendId,
+        runtimeId,
+        endsAt,
+      );
+  }
+
+  private trustNotice(backendId: string, runtimeId: string): string | null {
+    const row = this.trustEndings()
+      .exec(
+        "SELECT ends_at FROM computer_trust_ending WHERE backing=? AND runtime_id=?",
+        backendId,
+        runtimeId,
+      )
+      .toArray()[0];
+    if (row === undefined) return null;
+    const endsAt = z.number().parse(row.ends_at);
+    const stops = endsAt > Date.now() ? "stops" : "stopped";
+    return `Its HTTPS certificate could not be renewed while it runs and ${stops} working on ${new Date(endsAt).toUTCString()}: from then every HTTPS request from it fails. Restart this Computer to fix it.`;
+  }
+
+  /** What the owner of a running Computer should know about it. */
   reason(backendId: string, runtimeId: string) {
     const current = this.current(backendId);
     const started = current?.runtime_id === runtimeId ? current.reason : null;
@@ -432,7 +484,16 @@ export class RuntimeRecovery {
       this.savedAt(backendId),
     );
     const unplaced = this.unplacedNotice(backendId, runtimeId);
-    return joinNotices(unsaved, joinNotices(started, unplaced)) ?? undefined;
+    const notCopied = new PendingPulls(this.storage).notice(backendId);
+    return (
+      joinNotices(
+        this.trustNotice(backendId, runtimeId),
+        joinNotices(
+          unsaved,
+          joinNotices(notCopied, joinNotices(started, unplaced)),
+        ),
+      ) ?? undefined
+    );
   }
 }
 
@@ -462,6 +523,10 @@ function endedCause(reason: string, subject: "The Computer" | "it"): string {
     reason.includes("Scratch pool")
   )
     cause = "The server ran out of Computer disk space.";
+  else if (reason.startsWith("host_out_of_memory"))
+    cause = "The server ran out of memory.";
+  else if (reason.startsWith("computer_out_of_memory"))
+    cause = "Running it took more of our server's memory than we allow.";
   else if (reason.startsWith("ended for a host update"))
     cause = `${subject} was ended for a server update before its files could be saved.`;
   else if (

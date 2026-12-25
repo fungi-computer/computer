@@ -1,9 +1,11 @@
 // The Computer's own terminal: one PTY per client session, kept across
-// WebSocket reconnects. It speaks the wire the Hub terminal host already
+// WebSocket reconnects for as long as the Computer runs. It speaks the wire the Hub terminal host already
 // uses: binary frames carry PTY bytes both ways, a client text frame
 // `{"type":"resize","cols":N,"rows":N}` resizes, and the server sends
 // `{"type":"ready","information":{...}}` with display facts,
 // `{"type":"exit","code":N}` and `{"type":"error","message":"…"}`.
+// `ready` also names the shell and the stream offset its replay starts at, so
+// a client that reconnects drops the bytes it already has.
 //
 // `/ssh` is a second door on the same port: each WebSocket carries one raw SSH
 // stream (binary frames only) to a fixed `sshd -i`, run as this process's
@@ -15,9 +17,8 @@ import console from "node:console";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import process from "node:process";
-import { clearInterval, setInterval, setTimeout } from "node:timers";
+import { setTimeout } from "node:timers";
 import { URL } from "node:url";
-import pty from "node-pty";
 import manifest from "./package.json" with { type: "json" };
 import { createWebSocketStream, WebSocketServer } from "ws";
 import {
@@ -48,7 +49,9 @@ const sshFiles = [
 ];
 /** How long a hung-up SSH session's processes get after SIGTERM before SIGKILL. */
 const sshKillGraceMs = 2_000;
-const detachedLifetimeMs = 30 * 60 * 1_000;
+/** A shell that printed this recently is working, even with no child process. */
+const recentOutputMs = 60_000;
+const sessionLimitMessage = `This Computer already has ${String(maximumSessions)} terminals open or running jobs. Exit one, or stop the Computer, then try again.`;
 /** A client that cannot drain this much output reconnects and replays. */
 const maximumBufferedBytes = 4 * 1_024 * 1_024;
 const sessionPattern = /^[A-Za-z0-9._:-]{1,160}$/;
@@ -187,7 +190,7 @@ class TerminalSessions {
     let session = this.#sessions.get(id);
     if (session === undefined) {
       if (!this.#makeRoom()) {
-        send(socket, { type: "error", message: "terminal session limit" });
+        send(socket, { type: "error", message: sessionLimitMessage });
         socket.close(1013, "terminal session limit");
         return;
       }
@@ -201,7 +204,13 @@ class TerminalSessions {
     session.detachedAt = null;
     send(socket, {
       type: "ready",
+      shell: session.shell,
+      replayStart: session.ring.start,
       information: {
+        // Someone typed here before: a reload or a new window came back to it.
+        ...(session.used && {
+          resumed: { running: descendants(session.pty.pid).length > 0 },
+        }),
         computerName: labels.get("FUNGI_COMPUTER_NAME") ?? "Computer",
         teamName: labels.get("FUNGI_TEAM_NAME") ?? "unconfigured",
         modelDoor: labels.get("FUNGI_MODEL_DOOR") ?? "unconfigured",
@@ -215,6 +224,7 @@ class TerminalSessions {
     socket.on("message", (data, isBinary) => {
       if (session.socket !== socket || session.exited) return;
       if (isBinary) {
+        session.used = true;
         session.pty.write(Buffer.from(data));
         return;
       }
@@ -237,7 +247,7 @@ class TerminalSessions {
    */
   attachSsh(socket) {
     if (!sshHasRoom(this.#ssh.size) || !this.#makeRoom()) {
-      send(socket, { type: "error", message: "terminal session limit" });
+      send(socket, { type: "error", message: sessionLimitMessage });
       socket.close(1013, "terminal session limit");
       return;
     }
@@ -270,18 +280,6 @@ class TerminalSessions {
     });
   }
 
-  /** Hang up sessions nobody has attached to for the detached lifetime. */
-  reap() {
-    const now = this.#now();
-    for (const session of this.#sessions.values()) {
-      if (
-        session.detachedAt !== null &&
-        now - session.detachedAt >= detachedLifetimeMs
-      )
-        session.pty.kill("SIGHUP");
-    }
-  }
-
   closeAll() {
     for (const session of this.#ssh) {
       session.socket.close(1001, "Computer stopping");
@@ -293,11 +291,23 @@ class TerminalSessions {
     }
   }
 
+  /** A job is running under the shell, or it is printing by itself. */
+  #working(session) {
+    return (
+      descendants(session.pty.pid).length > 0 ||
+      this.#now() - session.outputAt < recentOutputMs
+    );
+  }
+
+  /**
+   * Detached shells are kept until the Computer stops. Only when every place is
+   * taken does the longest-detached idle one close; a working one never does.
+   */
   #makeRoom() {
     if (this.size < maximumSessions) return true;
     let oldest = null;
     for (const session of this.#sessions.values()) {
-      if (session.detachedAt === null) continue;
+      if (session.detachedAt === null || this.#working(session)) continue;
       if (oldest === null || session.detachedAt < oldest.detachedAt)
         oldest = session;
     }
@@ -309,16 +319,21 @@ class TerminalSessions {
 
   #open(id, cols, rows, labels) {
     const cwd = existsSync("/workspace") ? "/workspace" : "/";
+    const spawned = this.#spawn(terminalShell, ["-l"], {
+      name: "xterm-256color",
+      cols,
+      rows,
+      cwd,
+      env: shellEnvironment(labels),
+    });
     const session = {
       id,
-      pty: this.#spawn(terminalShell, ["-l"], {
-        name: "xterm-256color",
-        cols,
-        rows,
-        cwd,
-        env: shellEnvironment(labels),
-      }),
+      pty: spawned,
+      // Tells a client that reconnects whether this is still the same process.
+      shell: `${String(this.#now())}.${String(spawned.pid)}`,
       ring: new ReplayRing(replayBytes),
+      used: false,
+      outputAt: Number.NEGATIVE_INFINITY,
       socket: null,
       detachedAt: null,
       exited: false,
@@ -326,6 +341,8 @@ class TerminalSessions {
     session.pty.onData((text) => {
       const bytes = Buffer.from(text, "utf8");
       session.ring.push(bytes);
+      // The prompt a new shell prints is not work.
+      if (session.used) session.outputAt = this.#now();
       const socket = session.socket;
       if (socket === null || socket.readyState !== socket.OPEN) return;
       if (socket.bufferedAmount > maximumBufferedBytes) {
@@ -365,8 +382,8 @@ function spawnFixedSshd(id) {
 }
 
 /** Serve `/health` and the `/pty` and `/ssh` upgrades on one private container port. */
-export function startTerminalServer(port) {
-  const sessions = new TerminalSessions(pty.spawn, () => Date.now());
+export function startTerminalServer(port, spawnShell) {
+  const sessions = new TerminalSessions(spawnShell, () => Date.now());
   const sockets = new WebSocketServer({
     noServer: true,
     maxPayload: 1_024 * 1_024,
@@ -409,21 +426,16 @@ export function startTerminalServer(port) {
       sessions.attach(id, cols, rows, client, url.searchParams);
     });
   });
-  const reaper = setInterval(() => {
-    sessions.reap();
-  }, 60_000);
-  reaper.unref();
   const listening = new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, "0.0.0.0", () => {
       server.off("error", reject);
-      resolve();
+      resolve(server.address().port);
     });
   });
   return {
     listening,
     close() {
-      clearInterval(reaper);
       sessions.closeAll();
       sockets.close();
       server.close();

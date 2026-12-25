@@ -1,6 +1,8 @@
 import { computerReasonWithoutNames } from "@fungi.computer/agar/computer-contracts";
 import { RuntimeRecovery } from "../dist/runtime-recovery.js";
-/* global Response, TransformStream */
+import { PullPendingTracker } from "../dist/pull-pending.js";
+import { DurableWakes } from "@fungi.computer/watchdog/cloudflare";
+/* global EventTarget, Headers, MessageEvent, Response, TransformStream, WebSocket */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import console from "node:console";
@@ -277,6 +279,41 @@ test("a Computer's Internet access defaults on and persists off independently of
   } finally {
     first.close();
     second.close();
+  }
+});
+
+test("an erased Computer's meters end at once, and a late boot is never billed", async () => {
+  const { ComputerRuntimeUsage } = await import("../dist/fleet/index.js");
+  const database = new DatabaseSync(":memory:");
+  try {
+    const usage = new ComputerRuntimeUsage(
+      fromNodeSqlite(database).sql,
+      60_000,
+    );
+    const runtime = {
+      backing: { kind: "platform-container" },
+      size: "default",
+    };
+    usage.started({ ...runtime, runtimeId: "running", startedAt: 1_000 });
+    usage.closeForErasure(5_000);
+    usage.observe("running", { running: true, at: 900_000 });
+    usage.started({ ...runtime, runtimeId: "late", startedAt: 9_000 });
+    assert.deepEqual(
+      usage
+        .pending()
+        .map(({ runtimeId, startedAt, observedAt, ended }) => [
+          runtimeId,
+          observedAt - startedAt,
+          ended,
+        ]),
+      [
+        ["running", 4_000, true],
+        ["late", 0, true],
+      ],
+    );
+    assert.deepEqual(usage.open(), []);
+  } finally {
+    database.close();
   }
 });
 
@@ -895,6 +932,11 @@ function idleFleet(
     afterStop = () => undefined,
     backend = {},
     destroyKeepsRunning = false,
+    // The host saw no traffic to this VM.
+    inventory = async () => [],
+    alarmSlot = {},
+    // Throws for a host the deployment does not name.
+    hostFor = () => undefined,
   },
 ) {
   const clock = { now: 1_000_000 };
@@ -927,6 +969,7 @@ function idleFleet(
       deleteAlarm: async () => undefined,
       transaction: async (body) => body(),
       setAlarm: async () => undefined,
+      ...alarmSlot,
     },
     alarm: { waitUntil: () => undefined },
     computerId: "sleeper",
@@ -949,25 +992,28 @@ function idleFleet(
           destroy: async (error) => stop(error.message),
         },
       },
-      onBoxVmHost: () => ({
-        state: async () => {
-          if (runtime.unreadable) throw new Error("VM host unreachable");
-          return { ...runtime };
-        },
-        // The host saw no traffic to this VM.
-        inventory: async () => [],
-        destroy: async () => {
-          await stop("destroyed");
-          return { ok: true };
-        },
-        // vmd's `discard`: it ends only the runtime it was asked for.
-        discardForRestart: async (runtimeId, beforeDiscard) => {
-          beforeDiscard();
-          if (!runtime.running || runtime.runtimeId !== runtimeId) return false;
-          await stop("owner restart");
-          return true;
-        },
-      }),
+      onBoxVmHost: (hostId) => {
+        hostFor(hostId);
+        return {
+          state: async () => {
+            if (runtime.unreadable) throw new Error("VM host unreachable");
+            return { ...runtime };
+          },
+          inventory,
+          destroy: async () => {
+            await stop("destroyed");
+            return { ok: true };
+          },
+          // vmd's `discard`: it ends only the runtime it was asked for.
+          discardForRestart: async (runtimeId, beforeDiscard) => {
+            beforeDiscard();
+            if (!runtime.running || runtime.runtimeId !== runtimeId)
+              return false;
+            await stop("owner restart");
+            return true;
+          },
+        };
+      },
     },
   });
   fleet.containerRuntimeStarted({
@@ -1681,7 +1727,7 @@ const running = { state: "running" };
 const madeRoom = {
   state: "sleeping",
   reason:
-    "its server was full and a Pro Team's Computer needed the room. Your files were saved. Programs that were running have ended.",
+    "a paying Team needed the room on its full server, so it was put to sleep. Your files were saved. Programs that were running have ended. Start it again when you like: it starts when there is room, and with added credit it goes first.",
 };
 
 test("a bump saves before it stops, says why, and the next wake clears it", async (t) => {
@@ -2309,13 +2355,139 @@ test("only an idle Computer is stopped when others could make the room", async (
   assert.equal(await ask(), "in-use", "a command is still running");
   f.processes.running = false;
   const { computerKeepAwake } = await import("../dist/fleet/keep-awake.js");
-  const { sql } = fromNodeSqlite(f.database);
-  computerKeepAwake(sql, true);
-  assert.equal(await ask(), "in-use", "its owner keeps it awake");
-  computerKeepAwake(sql, false);
+  computerKeepAwake(fromNodeSqlite(f.database).sql, true);
+  assert.equal(
+    await f.bump({ onlyIfIdle: true, cause: "host-update" }),
+    "in-use",
+    "Keep awake still holds it against a stop that waits for idle",
+  );
   assert.equal(saves, 0, "a declined ask never saves");
-  assert.equal(await ask(), "stopped");
+  assert.equal(await ask(), "stopped", "but not against a paying Team's room");
   assert.equal(saves, 2);
+});
+
+/** A terminal or SSH upgrade as the Worker relays it, with both ends in view. */
+function attachSession(t, fleet, backing) {
+  class End extends EventTarget {
+    readyState = WebSocket.OPEN;
+    closed = undefined;
+    frames = [];
+    accept() {
+      this.accepted = true;
+    }
+    send(frame) {
+      this.frames.push(frame);
+    }
+    close(code, reason) {
+      this.readyState = WebSocket.CLOSED;
+      this.closed = { code, reason };
+    }
+  }
+  const guest = new End();
+  const ends = [new End(), new End()];
+  const NativeResponse = Response;
+  globalThis.WebSocketPair = class {
+    0 = ends[0];
+    1 = ends[1];
+  };
+  // Node's Response takes no 101; the relay only hands this one back.
+  globalThis.Response = function (body, init) {
+    return { ...init, body };
+  };
+  t.after(() => delete globalThis.WebSocketPair);
+  try {
+    fleet.trackResponse(
+      backing,
+      { webSocket: guest, body: null, headers: new Headers() },
+      { terminal: true },
+    );
+  } finally {
+    globalThis.Response = NativeResponse;
+  }
+  return {
+    traffic: () =>
+      ends[1].dispatchEvent(new MessageEvent("message", { data: "ping" })),
+    closed: () => ends[1].closed,
+  };
+}
+
+test("an idle SSH or terminal session with Keep awake does not hold a free Computer's room", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const guest = { lastActive: 0 };
+  const f = bumpedFleet(t, FleetLifecycle, {
+    inventory: async () => [
+      { id: "sleeper", runtimeId: "runtime-one", ...guest },
+    ],
+  });
+  const { computerKeepAwake } = await import("../dist/fleet/keep-awake.js");
+  computerKeepAwake(fromNodeSqlite(f.database).sql, true);
+  const session = attachSession(t, f.fleet, f.backing);
+  f.clock.now += 3 * minute;
+  guest.lastActive = f.clock.now;
+  assert.equal(
+    await f.bump({ onlyIfIdle: true }),
+    "in-use",
+    "work in the guest still spares it",
+  );
+  assert.equal(session.closed(), undefined);
+  f.clock.now += 2 * minute;
+  // ssh's keepalive: traffic on the socket, no work in the guest.
+  session.traffic();
+  assert.equal(await f.bump({ onlyIfIdle: true }), "stopped");
+  assert.equal(f.files.workspace, "last terminal edit");
+  assert.deepEqual(session.closed(), {
+    code: 4409,
+    reason:
+      "A paying Team needed the room on this server. Your Workspace is saved.",
+  });
+});
+
+test("a command that just ended spares a Computer with a session open", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  // A light command never moves the guest's clock.
+  const f = bumpedFleet(t, FleetLifecycle, {
+    inventory: async () => [
+      { id: "sleeper", runtimeId: "runtime-one", lastActive: 0 },
+    ],
+  });
+  attachSession(t, f.fleet, f.backing);
+  f.clock.now += 3 * minute;
+  await f.fleet.run(hostGrant("sleeper"), f.backing, async () => "read");
+  f.clock.now += 30_000;
+  assert.equal(await f.bump({ onlyIfIdle: true }), "in-use");
+  f.clock.now += 2 * minute;
+  assert.equal(await f.bump({ onlyIfIdle: true }), "stopped");
+});
+
+test("a Computer gives way to a paying Team after two idle minutes, not before", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const { plannedStopReason } = await import("../dist/fleet/lifecycle.js");
+  const f = bumpedFleet(t, FleetLifecycle);
+  f.clock.now += 2 * minute - 1_000;
+  assert.equal(await f.bump({ onlyIfIdle: true }), "in-use");
+  f.clock.now += 1_000;
+  assert.equal(await f.bump({ onlyIfIdle: true }), "stopped");
+  assert.equal(f.files.workspace, "last terminal edit");
+  assert.equal(
+    plannedStopReason("made-room"),
+    "a paying Team needed the room on its full server, so it was put to sleep. Your files were saved. Programs that were running have ended. Start it again when you like: it starts when there is room, and with added credit it goes first.",
+  );
+});
+
+test("a Computer whose guest cannot say whether it works never gives way", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  let unread = true;
+  const f = bumpedFleet(t, FleetLifecycle, {
+    inventory: async () => {
+      if (unread) throw new Error("The VM host did not answer");
+      return [];
+    },
+  });
+  f.clock.now += 3 * minute;
+  assert.equal(await f.bump({ onlyIfIdle: true }), "in-use");
+  assert.deepEqual(f.destroyed, []);
+  unread = false;
+  assert.equal(await f.bump({ onlyIfIdle: true }), "stopped");
 });
 
 test("a stop that no longer waits for idle interrupts a command, with its files saved", async (t) => {
@@ -2492,6 +2664,40 @@ test("a terminal save reconnect never boots a runtime stopped during its pull", 
   await assert.rejects(metered.restart({}, false), /cannot restart/);
   assert.equal(boots, 0);
 });
+test("a runtime answered while starts are paused is metered like any other", async () => {
+  const sent = [];
+  const { MeteredContainerHost } =
+    await import("../dist/metered-container-host.js");
+  const reported = [];
+  const host = {
+    start: async (env, enableInternet) => {
+      sent.push({ env, enableInternet });
+      return { runtimeId: "let-through" };
+    },
+  };
+  let answer = (_action, boot) => boot();
+  const metered = new MeteredContainerHost(
+    host,
+    { kind: "on-box-vm", hostId: "lab" },
+    () => "default",
+    ({ runtimeId }) => void reported.push(runtimeId),
+    () => ({ SETTING: "own" }),
+    undefined,
+    (action, boot) => answer(action, boot),
+  );
+  await metered.start({ ASKED: "too" }, true);
+  assert.deepEqual(sent, [
+    { env: { SETTING: "own", ASKED: "too" }, enableInternet: true },
+  ]);
+  // One that ran already, whose boot nobody saw end.
+  answer = async () => ({ runtimeId: "ran-already" });
+  await metered.start({}, false);
+  answer = () => Promise.reject(new Error("waits"));
+  await assert.rejects(metered.start({}, false), /waits/);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(reported, ["let-through", "ran-already"]);
+});
+
 test("adding durable exit observations preserves seeded usage and activity rows", async () => {
   const { ComputerRuntimeUsage } = await import("../dist/fleet/index.js");
   const database = new DatabaseSync(":memory:");
@@ -2807,3 +3013,156 @@ for (const outcome of ["saved", "never-healthy"]) {
     }
   });
 }
+
+test("the one native alarm serves the runtime watch and a copy retry, neither starving the other", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  let alarm = null;
+  const slot = {
+    getAlarm: async () => alarm,
+    setAlarm: async (due) => {
+      alarm = due;
+    },
+    deleteAlarm: async () => {
+      alarm = null;
+    },
+    transaction: async (body) => body(),
+  };
+  const fixture = idleFleet(t, FleetLifecycle, { vm: true, alarmSlot: slot });
+  const tracker = new PullPendingTracker(
+    fromNodeSqlite(fixture.database),
+    (due) => new DurableWakes({ storage: slot, sources: [] }).poke(due),
+  );
+  let retries = 0;
+  /** What the Hub's alarm does; the platform has consumed the alarm by then. */
+  const fire = async () => {
+    fixture.clock.now = alarm;
+    alarm = null;
+    await fixture.fleet.keepRuntimeWatch();
+    await tracker.runDue(async () => {
+      retries++;
+      tracker.scheduler.clear("vm-host-one");
+      return null;
+    });
+  };
+  const retryAt = (notBefore) =>
+    tracker.scheduler.schedule({
+      backend: "vm-host-one",
+      attempt: 1,
+      notBefore,
+    });
+  try {
+    await fixture.fleet.keepRuntimeWatch();
+    const watchEvery = alarm - fixture.clock.now;
+
+    // A retry due before the watch brings the alarm forward.
+    const early = fixture.clock.now + 1;
+    await retryAt(early);
+    assert.equal(alarm, early);
+    await fire();
+    assert.equal(retries, 1);
+    assert.equal(alarm, early + watchEvery, "the watch is armed again");
+
+    // A retry due after the watch waits, and survives the watch's firing.
+    const late = alarm + 1;
+    await retryAt(late);
+    assert.equal(alarm, late - 1);
+    await fire();
+    assert.equal(retries, 1);
+    assert.equal(alarm, late, "the retry is armed again");
+    await fire();
+    assert.equal(retries, 2);
+    assert.equal(alarm, late + watchEvery);
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("a host's word that a certificate could not be renewed reaches the owner", async (t) => {
+  const { answerHostTrustEnding } = await import("../dist/fleet/index.js");
+  const database = new DatabaseSync(":memory:");
+  t.after(() => database.close());
+  const storage = fromNodeSqlite(database);
+  const backends = [{ kind: "on-box-vm", hostId: "one" }];
+  const tell = (endsAt, hostId = "one") =>
+    answerHostTrustEnding(
+      new globalThis.Request(
+        `https://computer.test/__vm/${hostId}/trust-ending`,
+        {
+          method: "POST",
+          body: JSON.stringify({ runtimeId: "runtime-one", endsAt }),
+        },
+      ),
+      backends,
+      storage,
+    );
+  const recovery = new RuntimeRecovery(storage);
+  const notice = (runtimeId = "runtime-one") =>
+    recovery.reason("vm-one", runtimeId);
+
+  assert.equal((await tell(Date.UTC(2027, 0, 24), "two")).status, 404);
+  assert.equal(notice(), undefined);
+  assert.equal((await tell(Date.UTC(2099, 0, 24))).status, 204);
+  assert.match(
+    notice(),
+    /could not be renewed while it runs and stops working on .* 2099 .*Restart this Computer/u,
+  );
+  // A restart is a new runtime with the current certificate.
+  assert.equal(notice("runtime-two"), undefined);
+  await tell(null);
+  assert.equal(notice(), undefined);
+});
+
+test("a Computer attached to a retired VM host can be deleted once no VM is on record there", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const { OnBoxVmHostUnregisteredError } = await import("../dist/on-box-vm.js");
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    backend: {
+      attachedBackends: () => [
+        { kind: "on-box-vm", hostId: "host-one" },
+        { kind: "on-box-vm", hostId: "host-retired" },
+      ],
+    },
+    hostFor: (hostId) => {
+      if (hostId === "host-retired")
+        throw new OnBoxVmHostUnregisteredError(hostId);
+    },
+  });
+  try {
+    assert.deepEqual(await f.fleet.stopAll("Team erasure", "no-save"), []);
+    assert.deepEqual(f.destroyed, ["destroyed"]);
+    assert.deepEqual(
+      f.fleet
+        .takeFacts()
+        .flatMap((fact) => (fact.kind === "diagnostic" ? [fact.event] : [])),
+      ["computer_erasure_host_retired"],
+    );
+  } finally {
+    f.database.close();
+  }
+});
+
+test("a delete finishes without a retired VM host that still has a VM on record, and says so", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const { OnBoxVmHostUnregisteredError } = await import("../dist/on-box-vm.js");
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    backend: {
+      attachedBackends: () => [{ kind: "on-box-vm", hostId: "host-one" }],
+    },
+    hostFor: (hostId) => {
+      throw new OnBoxVmHostUnregisteredError(hostId);
+    },
+  });
+  try {
+    assert.deepEqual(await f.fleet.stopAll("Team erasure", "no-save"), []);
+    assert.deepEqual(f.fleet.usage.open(), []);
+    assert.ok(
+      f.fleet
+        .takeFacts()
+        .some((fact) => fact.event === "computer_erasure_vm_left_behind"),
+    );
+  } finally {
+    f.database.close();
+  }
+});

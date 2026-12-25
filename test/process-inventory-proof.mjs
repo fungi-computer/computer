@@ -966,7 +966,10 @@ test("reopening a current-version table is not itself a reset", () => {
 });
 
 test("PullPendingTracker is a faithful delegate for @cloudflare/computer's retryScheduler", async () => {
-  const tracker = new PullPendingTracker();
+  const tracker = new PullPendingTracker(
+    sqliteStorage(),
+    async () => undefined,
+  );
   assert.equal(
     await tracker.scheduler.get("backend-a"),
     undefined,

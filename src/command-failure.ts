@@ -56,6 +56,11 @@ function redact(text: string, secrets: readonly string[]): string {
     : result;
 }
 
+/** This host cannot run Computers, so nothing was ever sent to one. */
+export function computersUnavailable(cause: unknown): cause is Error {
+  return cause instanceof Error && cause.name === "ComputersUnavailableError";
+}
+
 /**
  * Turn a thrown command failure into what the caller is told. A command that
  * never reached dispatch did not run: that is a failed result carrying its
@@ -86,6 +91,17 @@ export function describeCommandFailure(
         truncated: false,
         stderr:
           "The command did not start because the Computer stopped responding. Try again or ask its owner to restart it. Restart will be refused if its files cannot be saved.",
+      },
+    };
+  if (computersUnavailable(input.cause))
+    return {
+      kind: "not_started",
+      output: {
+        status: "failed",
+        exitCode: -1,
+        stdout: "",
+        truncated: false,
+        stderr: input.cause.message,
       },
     };
   // Its record stays "unknown", as a published Workflow already handles it.

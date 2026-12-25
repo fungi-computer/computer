@@ -8,9 +8,15 @@ import { saveTwice, stopRecordedVm } from "../saved-vm-stop.js";
 import {
   computerUnsavedSentence,
   type ComputerUnsavedFiles,
+  computerMadeRoomCloseCode,
+  computerMadeRoomNotice,
+  computerMadeRoomSessionLine,
 } from "@fungi.computer/agar/computer-contracts";
 import { requireAgreedLoss } from "../unsaved-files.js";
-import type { OnBoxVmExitEvent } from "../on-box-vm.js";
+import {
+  OnBoxVmHostUnregisteredError,
+  type OnBoxVmExitEvent,
+} from "../on-box-vm.js";
 import * as Data from "effect/Data";
 import {
   DurableWakes,
@@ -21,7 +27,10 @@ import type {
   ComputerDO as NativeComputerDO,
   OnBoxVmContainerHost,
 } from "../index.js";
-import { computerContainerSleepAfterMs } from "../container-policy.js";
+import {
+  computerContainerSleepAfterMs,
+  computerGivesWayAfterIdleMs,
+} from "../container-policy.js";
 import {
   attachedBackendId,
   type ContainerRuntimeStart,
@@ -39,6 +48,14 @@ import type { ComputerGrant } from "./wire.js";
 export const poolFullReason =
   "this server ran low on space. Saved Workspace files are safe. Unsaved work was lost.";
 
+const outOfMemoryReason =
+  "this server ran out of memory. Saved Workspace files are safe. Unsaved work was lost.";
+
+// A guest cannot pass its own RAM, so a kill at the VM's limit is always the
+// server software around it.
+const ownMemoryReason =
+  "running it took more of our server's memory than we allow. That is a fault on our side. Saved Workspace files are safe; unsaved work was lost.";
+
 /** An operator gave this Computer up so that its server could be updated. */
 function endedUnsavedReason(lastSavedAt: number | null): string {
   const ended =
@@ -54,6 +71,7 @@ export const plannedStopCauseSchema = z.enum([
   "host-update",
   "runtime-limit",
   "usage-refused",
+  // Stops nothing any more; a Computer it stopped before still reads it.
   "usage-unrecorded",
 ]);
 export type PlannedStopCause = z.infer<typeof plannedStopCauseSchema>;
@@ -63,19 +81,22 @@ const filesSaved = (except: ComputerUnsavedFiles | null) =>
     ? "Your files were saved."
     : computerUnsavedSentence("except", except);
 const plannedStopWords = {
-  "made-room": "its server was full and a Pro Team's Computer needed the room.",
+  "made-room": computerMadeRoomNotice,
   "host-update": "it was stopped for an update.",
   "runtime-limit": "it reached the longest time one run can last.",
   "usage-refused":
     "its usage could not be charged to the Team. Check the Team's credit.",
   "usage-unrecorded": "Fungi could not record its usage.",
 } as const satisfies Record<PlannedStopCause, string>;
+/** What the owner can do next after making room. */
+const startAgainAfterMakingRoom =
+  " Start it again when you like: it starts when there is room, and with added credit it goes first.";
 /** What the owner reads after a planned stop, completing "Computer stopped: ...". */
 export const plannedStopReason = (
   cause: PlannedStopCause,
   except: ComputerUnsavedFiles | null = null,
 ) =>
-  `${plannedStopWords[cause]} ${filesSaved(except)} Programs that were running have ended.`;
+  `${plannedStopWords[cause]} ${filesSaved(except)} Programs that were running have ended.${cause === "made-room" ? startAgainAfterMakingRoom : ""}`;
 
 /** The owner's answer to a Stop refused for files that cannot be saved. */
 export type ComputerStopAgreement = Readonly<{
@@ -271,6 +292,9 @@ export class FleetGrantRefused extends Error {
   }
 }
 
+/** Ends this Computer's open sessions because a paying Team needs its room. */
+class MadeRoomEnded extends Error {}
+
 /** One transport bridge for host activity and terminal socket lifetime. */
 export function trackComputerResponse(
   response: Response,
@@ -317,10 +341,12 @@ export function trackComputerResponse(
     };
     const end = () => {
       detach();
-      if (socket.readyState === WebSocket.OPEN)
-        socket.close(4403, "Computer access ended");
-      if (server.readyState === WebSocket.OPEN)
-        server.close(4403, "Computer access ended");
+      const [code, reason] =
+        options.ended?.reason instanceof MadeRoomEnded
+          ? [computerMadeRoomCloseCode, computerMadeRoomSessionLine]
+          : [4403, "Computer access ended"];
+      if (socket.readyState === WebSocket.OPEN) socket.close(code, reason);
+      if (server.readyState === WebSocket.OPEN) server.close(code, reason);
     };
     options.ended?.addEventListener("abort", end);
     socket.addEventListener(
@@ -406,6 +432,8 @@ export class FleetLifecycle {
   readonly #watchMs: number;
   readonly #wakes: DurableWakes;
   #hostedOperations = 0;
+  /** When the last `run` call ended; socket traffic never moves it. */
+  #operationEndedAt = 0;
   /** Calls and connections open now; `endHostedWork` ends them all at once. */
   #hostedWork = new AbortController();
   /** Terminal sockets open right now: a person is attached, however quiet. */
@@ -590,7 +618,8 @@ export class FleetLifecycle {
       return result;
     } finally {
       this.#hostedOperations--;
-      this.#lastHostedActivity = Date.now();
+      this.#operationEndedAt = Date.now();
+      this.#lastHostedActivity = this.#operationEndedAt;
       this.usage.touchActivity(backing, this.#lastHostedActivity);
       if (backing.kind === "on-box-vm") {
         if (this.#hostedOperations === 0 && !this.usage.hasOpen(backing))
@@ -734,7 +763,7 @@ export class FleetLifecycle {
     runtimeId: string,
     backing: HostedBacking,
     now: number,
-  ): Promise<void> {
+  ): Promise<number | undefined> {
     if (backing.kind !== "on-box-vm") return;
     const inventory = await this.ports.backend
       .onBoxVmHost(backing.hostId)
@@ -744,6 +773,7 @@ export class FleetLifecycle {
     );
     if (vm?.runtimeId !== runtimeId) return;
     this.usage.touchActivity(backing, Math.min(vm.lastActive, now));
+    return vm.lastActive;
   }
 
   /** Whether an idle runtime has passed its sleep window. */
@@ -870,9 +900,22 @@ export class FleetLifecycle {
     }
     const now = Date.now();
     const token = this.usage.slotToken(runtimeId);
-    await this.recordGuestActivityBestEffort(runtimeId, backing, now);
-    if (input.onlyIfIdle && this.inUse(runtimeId, backing, now))
-      return "in-use";
+    // A stop that waits for idle needs the guest's own word on it: unread, the
+    // Computer may be working, so it keeps running.
+    let guestActive: number | undefined;
+    if (input.onlyIfIdle)
+      try {
+        guestActive = await this.recordGuestActivity(runtimeId, backing, now);
+      } catch (cause) {
+        this.diagnostic("computer_activity_unread", "planned-stop", cause);
+        return "in-use";
+      }
+    else await this.recordGuestActivityBestEffort(runtimeId, backing, now);
+    const busy =
+      input.cause === "made-room"
+        ? this.working(runtimeId, backing, now, guestActive)
+        : this.inUse(runtimeId, backing, now);
+    if (input.onlyIfIdle && busy) return "in-use";
     const beforeDeadline = () => {
       if (Date.now() >= input.deadlineAt) throw new PlannedStopExpiredError();
     };
@@ -905,16 +948,42 @@ export class FleetLifecycle {
     backing: HostedBacking,
     now: number,
   ): boolean {
-    if (
-      this.awake ||
-      this.ports.backend.hasRunningProcesses(
-        attachedBackendId(backing),
-        this.usage.startedAt(runtimeId) ?? now,
-      )
-    )
-      return true;
+    if (this.awake || this.runsCommand(runtimeId, backing, now)) return true;
     const last = this.usage.lastActivity(runtimeId, now);
     return last !== null && now - last < recentUseMs;
+  }
+
+  /**
+   * Whether this Computer is at work, which alone spares it when a paying Team
+   * needs its room. Keep awake and an attached terminal or SSH session hold it
+   * against idle sleep only. A session's own traffic (SSH's keepalive) moves
+   * the Hub's clock, so while one is open it is not read: the guest's clock
+   * is, and when the last call ended, which a light command never moves it for.
+   */
+  private working(
+    runtimeId: string,
+    backing: HostedBacking,
+    now: number,
+    guestActive: number | undefined,
+  ): boolean {
+    if (this.#hostedOperations > 0 || this.runsCommand(runtimeId, backing, now))
+      return true;
+    const last =
+      this.#openSockets > 0
+        ? Math.max(guestActive ?? now, this.#operationEndedAt)
+        : this.usage.lastActivity(runtimeId, now);
+    return last !== null && now - last < computerGivesWayAfterIdleMs;
+  }
+
+  private runsCommand(
+    runtimeId: string,
+    backing: HostedBacking,
+    now: number,
+  ): boolean {
+    return this.ports.backend.hasRunningProcesses(
+      attachedBackendId(backing),
+      this.usage.startedAt(runtimeId) ?? now,
+    );
   }
 
   /** Why it stopped is recorded with the stop itself, and taken back with it. */
@@ -927,6 +996,8 @@ export class FleetLifecycle {
     const record = {
       stopping: () => {
         this.usage.plannedStop(runtimeId, cause);
+        // Said before the runtime goes, or its own close would say nothing.
+        if (cause === "made-room") this.endHostedWork(new MadeRoomEnded());
       },
       kept: () => {
         this.usage.plannedStopWithdrawn(runtimeId);
@@ -1073,6 +1144,8 @@ export class FleetLifecycle {
       | null,
   ): string | undefined {
     if (exit?.code === "scratch_pool_full") return poolFullReason;
+    if (exit?.code === "host_out_of_memory") return outOfMemoryReason;
+    if (exit?.code === "computer_out_of_memory") return ownMemoryReason;
     const recovery = new RuntimeRecovery(this.ports.storage);
     if (exit?.code === "host_update_unsaved")
       return endedUnsavedReason(recovery.lastSavedAt(backing));
@@ -1167,20 +1240,27 @@ export class FleetLifecycle {
   }
   private async observeOpenRuntimes(
     allowIdleSleep = true,
+    erasing = false,
   ): Promise<HostedBacking[]> {
     const token = this.usage.slotToken();
     const open = this.usage.open();
     const runningBackings: HostedBacking[] = [];
     for (const [index, row] of open.entries()) {
-      const observed = await this.observeRuntime(
-        row.runtimeId,
-        row.backing,
-        index === 0,
-        allowIdleSleep,
-      );
+      const observed =
+        erasing &&
+        row.backing.kind === "on-box-vm" &&
+        !this.hostIsRegistered(row.backing.hostId)
+          ? this.leftBehind(row.runtimeId)
+          : await this.observeRuntime(
+              row.runtimeId,
+              row.backing,
+              index === 0,
+              allowIdleSleep,
+            );
       if (observed.running) runningBackings.push(row.backing);
       this.usage.observe(row.runtimeId, observed);
     }
+    if (erasing) runningBackings.push(...(await this.observeUnconfirmed()));
     if (
       open.length > 0 &&
       this.#hostedOperations === 0 &&
@@ -1188,6 +1268,26 @@ export class FleetLifecycle {
     )
       this.#facts.push({ kind: "reservation.release", token });
     return runningBackings;
+  }
+
+  /** Runtimes whose meters an earlier try ended: still to be seen to end. */
+  private async observeUnconfirmed(): Promise<HostedBacking[]> {
+    const running: HostedBacking[] = [];
+    for (const { runtimeId, backing } of this.usage.unconfirmed()) {
+      if (
+        backing.kind === "on-box-vm" &&
+        !this.hostIsRegistered(backing.hostId)
+      )
+        this.leftBehind(runtimeId);
+      else if (
+        (await this.observeRuntime(runtimeId, backing, false, false)).running
+      ) {
+        running.push(backing);
+        continue;
+      }
+      this.usage.forgetUnconfirmed(runtimeId);
+    }
+    return running;
   }
 
   /** Record guest activity for every open runtime before one is destroyed; best-effort, so an unreachable host never blocks a stop. */
@@ -1235,7 +1335,35 @@ export class FleetLifecycle {
           : "best-effort";
     this.usage.ensure();
     await this.recordOpenGuestActivity();
-    const backings = this.usage.open().map(({ backing }) => backing);
+    // An erasure cannot wait for a retired host to come back: it never will.
+    const backings = [
+      ...this.usage.open(),
+      ...(save === "none" ? this.usage.unconfirmed() : []),
+    ]
+      .map(({ backing }) => backing)
+      .filter(
+        (backing, index, all) =>
+          all.findIndex(
+            (other) => attachedBackendId(other) === attachedBackendId(backing),
+          ) === index &&
+          !(
+            save === "none" &&
+            backing.kind === "on-box-vm" &&
+            !this.hostIsRegistered(backing.hostId)
+          ),
+      );
+    // Before the storage goes, a VM the ledger never saw is ended too: its boot
+    // may have outlived the call that started it, and nothing would stop it.
+    if (save === "none")
+      for (const backing of this.ports.backend.attachedBackends())
+        if (
+          backing.kind === "on-box-vm" &&
+          !backings.some(
+            (open) => attachedBackendId(open) === attachedBackendId(backing),
+          ) &&
+          this.hostIsRegistered(backing.hostId)
+        )
+          backings.push(backing);
     await Promise.all(
       backings.map((backing) => this.stopOrKeep(backing, reason, save)),
     );
@@ -1244,7 +1372,29 @@ export class FleetLifecycle {
       backings.length === 0
     )
       await this.stopOrKeep({ kind: "platform-container" }, reason, save);
-    return this.observeOpenRuntimes(false);
+    return this.observeOpenRuntimes(false, save === "none");
+  }
+  /**
+   * A VM still on record on a retired host: its meter ends when it was last
+   * seen running, and only we can clear what that box still holds.
+   */
+  private leftBehind(runtimeId: string) {
+    this.diagnostic("computer_erasure_vm_left_behind", "erasure");
+    return {
+      running: false,
+      at: this.usage.observedAt(runtimeId) ?? Date.now(),
+    };
+  }
+  /** A retired host runs nothing this ledger has no row for: skip it, and say so. */
+  private hostIsRegistered(hostId: string): boolean {
+    try {
+      this.ports.backend.onBoxVmHost(hostId);
+      return true;
+    } catch (cause) {
+      if (!(cause instanceof OnBoxVmHostUnregisteredError)) throw cause;
+      this.diagnostic("computer_erasure_host_retired", "erasure", cause);
+      return false;
+    }
   }
   /** A runtime whose files must be saved first stays up when they are not. */
   private async stopOrKeep(

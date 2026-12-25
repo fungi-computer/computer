@@ -32,6 +32,10 @@ export {
   type ComputerStopAgreement,
   type ComputerStopRequest,
 } from "./lifecycle.js";
+export {
+  OnBoxVmHostUnregisteredError,
+  OnBoxVmUnreachableError,
+} from "../on-box-vm.js";
 export { ComputerLosesFilesError } from "../unsaved-files.js";
 export { unpaidEndReason } from "../runtime-recovery.js";
 export { computerKeepAwake } from "./keep-awake.js";
@@ -60,7 +64,7 @@ export {
   type SaveAndStopResult,
   type PlannedStopCause,
 } from "./lifecycle.js";
-export { answerHostSaveStop } from "./host-save-stop.js";
+export { answerHostSaveStop, answerHostTrustEnding } from "./host-save-stop.js";
 export { createFleetComputers } from "./computers.js";
 export {
   computerCreateEnvironmentSchema,

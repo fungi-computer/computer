@@ -1,5 +1,67 @@
 # @fungi.computer/computer
 
+## 0.29.0
+
+### Minor Changes
+
+- Changes since 0.28.0:
+
+  - fix(hub): tell us about a VM left behind after a delete has failed once
+  - fix(oyster): close an open terminal when its owner loses access
+  - fix(computer): count a command that just ended as work while a terminal is
+    open
+  - feat(hub): let paying teams go first when the server is full
+  - fix(hub): finish every Computer delete and say why one is stuck
+  - fix(hub): keep a computer running while its usage is unrecorded
+  - fix(computer): start the memory stop reason as the rest of its sentence
+  - fix(computer): say a kill at the VM's own limit is our fault
+  - fix(hub): stop waiting on a silent service and say which one
+  - fix(computer): say Computers are unavailable on a host that cannot run them
+  - fix(computer): say whose memory limit ended a Computer and alert on the
+    kills
+  - fix(computer): cap the VMs' memory on the box and name an out-of-memory kill
+  - fix(computer): write nothing when an alarm finds no pending copy
+  - fix(computer-vm): give a running computer the renewed https certificate
+  - fix(hub): name an unread credit balance and an unreachable computer server
+  - fix(computer): read the pending copy with optional chaining
+  - fix(computer): let a Computer be deleted when a host it once used is gone
+  - fix(computer): let neither the runtime watch nor the copy retry starve the
+    other
+  - fix(computer): wake a failed file copy's retry with the object's alarm
+  - fix(mycelium): keep failure words and keys out of operator logs
+  - fix(computer): retry a failed file copy and say when it cannot be done
+  - fix(computer): write the paused start's answer type out in the open
+  - fix(computer): keep each App's shell its own and say how to free a full
+    Computer
+  - fix(computer): finish or undo a delete that meets a start
+  - fix(computer): say a job kept running only when one is
+  - fix(computer): keep a shell and its job until the Computer stops
+  - fix(computer): send a start let through a pause down the ordinary path
+  - fix(computer): say that Computers are paused when a Restart is refused
+  - fix(computer): keep Computers and the waiting line through a pause on starts
+  - fix(computer): log whose files were left unsaved
+  - fix(hub): keep a start in line while the server has no disk room for it
+  - fix(computer): let a running Computer save and stop while starts are paused
+  - fix(computer): let go and rust downloads through the network gate
+  - fix(computer): fix the README entrypoint list and link
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.52.0
+  - @fungi.computer/cairn@0.1.3
+  - @fungi.computer/computer-contract@0.7.2
+  - @fungi.computer/cordyceps@0.5.7
+  - @fungi.computer/knapsack@0.6.9
+  - @fungi.computer/seam@0.2.34
+  - @fungi.computer/watchdog@0.5.1
+
 ## 0.28.0
 
 ### Minor Changes

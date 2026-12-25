@@ -196,3 +196,19 @@ test("a Computer without a machine says so in plain words", () => {
       },
     );
 });
+
+test("a host with no Computers is a failure in the host's own words", () => {
+  const cause = new Error(
+    "Computers are not available on this self-hosted setup.",
+  );
+  cause.name = "ComputersUnavailableError";
+  const outcome = describeCommandFailure({
+    stage: "dispatched",
+    cause,
+    secrets: [],
+    hosted: false,
+  });
+  assert.equal(outcome.kind, "not_started");
+  assert.equal(outcome.output.status, "failed");
+  assert.equal(outcome.output.stderr, cause.message);
+});

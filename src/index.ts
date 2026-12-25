@@ -27,6 +27,7 @@ import { portPreviewFailure } from "./port-failure.js";
 import { forwardPreviewWaitingForPort } from "./preview-wait.js";
 export type { WorkspaceRuntimeResultOptions } from "@fungi.computer/cloudflare-computer";
 export { createLocalBackendReplayStore } from "./local-backend-replay.js";
+export { computersUnavailable } from "./command-failure.js";
 import {
   holdsStoredFile,
   storedFileAt,
@@ -80,6 +81,7 @@ import { z } from "zod";
 import { SystemTrustContainerBackend } from "./container-system-trust.js";
 import { computerTransportBackend } from "./transport-backend.js";
 import { PullPendingTracker } from "./pull-pending.js";
+import { DurableWakes } from "@fungi.computer/watchdog/cloudflare";
 import {
   ComputerFileConflict,
   ComputerFileRangeError,
@@ -168,9 +170,11 @@ import {
 } from "./files.js";
 import { computerExecutionResult } from "./execution-result.js";
 import {
+  computersUnavailable,
   describeCommandFailure,
   type CommandStage,
 } from "./command-failure.js";
+import { reportCatchFailure, UnsavedFilesLog } from "./failure.js";
 import { ComputerOperationRecord } from "./operation-record.js";
 import { createComputerExecutionLifecycle } from "./execution-lifecycle.js";
 import { applyWorkspacePatch } from "./files-patch.js";
@@ -196,13 +200,14 @@ import {
   type ServicesRuntime,
 } from "./services-tools.js";
 import {
-  assertComputerContainersEnabled,
   ComputerContainersPausedError,
   configureComputerContainer,
   hostedComputerContainersPaused,
+  reconnectWhilePaused,
 } from "./container-policy.js";
 import {
   OnBoxVmContainerHost,
+  OnBoxVmHostUnregisteredError,
   onBoxVmPlacement,
   type OnBoxVmEnv,
   type OnBoxVmPlacement,
@@ -588,7 +593,7 @@ export type ComputerEnv = OnBoxVmEnv &
     COMPUTER_EGRESS?: (options: {
       props: { computerObjectId: string };
     }) => Fetcher;
-    /** Platform kill switch for container-backed Computer operations. */
+    /** Platform switch: "paused" starts no hosted Computer; running ones still save and stop. */
     HOSTED_COMPUTERS?: string;
     /** This Computer's own namespace; derives and verifies its object id. */
     COMPUTER?: Readonly<{ idFromName(name: string): DurableObjectId }>;
@@ -649,6 +654,7 @@ class ContainerComputer extends ContainerComputerBase {
   readonly #runtimeSaves = new Map<string, Set<RuntimeSaveLease>>();
 
   readonly #onBoxVms = new Map<string, OnBoxVmContainerHost>();
+  readonly #unsavedLog = new UnsavedFilesLog(() => this.logIds());
   #generation: WorkspaceGeneration | undefined;
   readonly #rootedWorkspaces = new WeakSet<Workspace>();
   /** Parked dial-ins from attached machines; survives Workspace rebuilds. */
@@ -666,14 +672,13 @@ class ContainerComputer extends ContainerComputerBase {
     },
   );
   /**
-   * Preserves `@cloudflare/computer`'s own pull-retry capability (its
-   * `retryScheduler` option) across every Workspace generation: whoever
-   * later wires a Durable Object alarm to `Workspace.retryPendingSync`
-   * needs its real, dedup'd-by-runtime intents, not a stand-in. Per-exit
-   * sync status is attributed per drain instead (`drainProcessExit`,
-   * `observeSync`), not read from this tracker.
+   * A failed post-command pull, kept and retried across every Workspace
+   * generation. Per-exit sync status is attributed per drain instead
+   * (`drainProcessExit`, `observeSync`), not read from this tracker.
    */
-  readonly #pullPending = new PullPendingTracker();
+  readonly #pullPending = new PullPendingTracker(this.state.storage, (due) =>
+    new DurableWakes({ storage: this.state.storage, sources: [] }).poke(due),
+  );
   #creationEnvironment:
     ReturnType<typeof createComputerEnvironment> | undefined;
   protected creationEnvironment() {
@@ -697,6 +702,13 @@ class ContainerComputer extends ContainerComputerBase {
         computerKeepAwake(ctx.storage.sql),
       ),
     );
+  }
+
+  protected logIds() {
+    return {
+      computerId: this.computerName() ?? null,
+      vmId: this.state.id.toString(),
+    };
   }
 
   /**
@@ -739,7 +751,6 @@ class ContainerComputer extends ContainerComputerBase {
   public override getWorkspaceContainer(
     options: WorkspaceContainerOptions = {},
   ) {
-    assertComputerContainersEnabled(this.bindings.HOSTED_COMPUTERS);
     if (this.state.container === undefined)
       throw new ComputerBackendUnavailableError("no_backend");
     return new WorkspaceContainerAPI(this.state, options);
@@ -1018,18 +1029,30 @@ class ContainerComputer extends ContainerComputerBase {
           action,
         );
       },
+      (action, boot) =>
+        hostedComputerContainersPaused(this.bindings.HOSTED_COMPUTERS)
+          ? reconnectWhilePaused(
+              action,
+              () => this.#runningRuntime(backing),
+              this.holdsPausedStarts(backing) ? boot : undefined,
+            )
+          : undefined,
     );
+  }
+
+  /** Whether the owner's line holds a start of `backing` until the pause ends. */
+  protected holdsPausedStarts(backing: HostedBacking): boolean {
+    void backing;
+    return false;
   }
 
   /** The on-box VM host service for `hostId`, one per placement. */
   protected onBoxVmHost(hostId: string): OnBoxVmContainerHost {
-    assertComputerContainersEnabled(this.bindings.HOSTED_COMPUTERS);
     const placement: OnBoxVmPlacement | undefined = onBoxVmPlacement(
       this.bindings,
       hostId,
     );
-    if (placement === undefined)
-      throw new Error(`Computer VM host ${hostId} is not registered`);
+    if (placement === undefined) throw new OnBoxVmHostUnregisteredError(hostId);
     let host = this.#onBoxVms.get(hostId);
     if (host === undefined) {
       host = this.createOnBoxVmHost(placement);
@@ -1168,7 +1191,9 @@ class ContainerComputer extends ContainerComputerBase {
           const owner = runtimeId ?? this.#runtimeIds.get(backend);
           if (owner === undefined) return;
           const recovery = new RuntimeRecovery(this.state.storage);
-          recovery.leftUnsaved(backend, owner, readUnsavedFiles(unsavedFiles));
+          const unsaved = readUnsavedFiles(unsavedFiles);
+          recovery.leftUnsaved(backend, owner, unsaved);
+          this.#unsavedLog.left(backend, owner, unsaved);
           recovery.leftUnplaced(
             backend,
             owner,
@@ -1192,6 +1217,19 @@ class ContainerComputer extends ContainerComputerBase {
         }),
       );
     return this.#generation.workspace;
+  }
+
+  /**
+   * Retry the failed post-command pulls that are due, never booting a runtime.
+   * A host with alarm work of its own calls this from its `alarm`.
+   */
+  override async alarm(): Promise<void> {
+    await this.#pullPending.runDue(async (backend) => {
+      const hosted = this.hostedRoute();
+      if (hosted?.id !== backend) return null;
+      if (!(await this.containerRunning(hosted.backing))) return null;
+      return await this.workspace().retryPendingSync(backend);
+    });
   }
 
   /**
@@ -1435,6 +1473,9 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     assertAuthority();
     const route = this.hostedRoute();
     if (!route || !runtimeId) return false;
+    // Nothing would boot after the stop, so the runtime that runs is kept.
+    if (hostedComputerContainersPaused(this.bindings.HOSTED_COMPUTERS))
+      throw new ComputerContainersPausedError();
     const recovery = new RuntimeRecovery(this.state.storage);
     const withoutSaving = options.withoutSaving === true;
     if (withoutSaving && !recovery.restartRefused(route.backing, runtimeId))
@@ -1580,6 +1621,8 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         confirmation: cause.confirmation,
         repeated: cause.repeated,
       };
+    if (cause instanceof ComputerContainersPausedError)
+      return { error: "computers_paused" as const, message: cause.message };
     const error =
       cause instanceof Error && cause.name === "ComputerSaveFailedError"
         ? cause.cause
@@ -1676,12 +1719,12 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         const { status, exitCode, stdout, stderr } = await run.result();
         return { status, exitCode, stdout, stderr };
       },
-      report: ({ name, failure, detail }) => {
+      // The detail is the service's own output, the customer's: never logged.
+      report: ({ name, failure }) => {
         Effect.runSync(
           Effect.logError("Computer service was not applied", {
             name,
             failure,
-            detail,
           }),
         );
       },
@@ -2219,12 +2262,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   async #syncRunningHosted(direction: "push" | "pull"): Promise<void> {
     const hosted = this.hostedRoute();
     if (hosted === undefined) return;
-    try {
-      if (!(await this.containerRunning(hosted.backing))) return;
-    } catch (cause) {
-      if (cause instanceof ComputerContainersPausedError) return;
-      throw cause;
-    }
+    if (!(await this.containerRunning(hosted.backing))) return;
     await this.#syncHosted(direction, hosted.id);
   }
 
@@ -2235,7 +2273,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       if (direction === "push") await workspace.push(id);
       else await workspace.pull(id);
     } catch (cause) {
-      console.error(`Computer Workspace ${direction} failed`, cause);
+      reportCatchFailure(`workspace.${direction}`, cause, this.logIds());
     }
   }
 
@@ -2252,7 +2290,6 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     try {
       if (!(await this.containerRunning(hosted.backing))) return null;
     } catch (cause) {
-      if (cause instanceof ComputerContainersPausedError) return null;
       const failure = cause instanceof Error ? cause : new Error(String(cause));
       // The message is the vmd status call's own: no credential, no file bytes.
       console.error(
@@ -2289,7 +2326,6 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         } else if (!(await this.containerRunning(backend))) continue;
         await workspace.pull(id);
       } catch (cause) {
-        if (cause instanceof ComputerContainersPausedError) continue;
         console.error(
           `Computer Workspace pull before a ${operation} failed`,
           cause,
@@ -2918,6 +2954,8 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       run = await control.dispatch;
       if (executionContext !== undefined) this.#executions.opened(id);
     } catch (error) {
+      // Nothing was sent: this host cannot run a Computer.
+      if (computersUnavailable(error)) dispatched = false;
       if (executionContext !== undefined) {
         await this.#closeExecution(
           id,
@@ -2930,6 +2968,10 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         }
         // A failed dispatch reply is not proof that native spawn failed.
         return this.#settle(id, { state: "uncertain" });
+      }
+      if (computersUnavailable(error)) {
+        this.#processes.release(id);
+        throw error;
       }
       // A transport failure after dispatch may still have started it.
       const observed = await observeProcess(
@@ -3523,8 +3565,10 @@ export { WorkspaceProxy, WorkspaceServiceProxy };
 export { computerName, learnComputerName } from "./computer-name.js";
 export {
   OnBoxVmContainerHost,
+  OnBoxVmHostUnregisteredError,
   OnBoxVmTimeoutError,
   OnBoxVmUnavailableError,
+  OnBoxVmUnreachableError,
   onBoxVmPlacement,
   onBoxVmIngress,
   onBoxVmExitEventSchema,

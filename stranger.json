@@ -140,6 +140,8 @@
     "package/dist/stored-file.d.ts",
     "package/dist/stored-file.js",
     "package/dist/team-candidate-builder.mjs",
+    "package/dist/terminal-fence.d.ts",
+    "package/dist/terminal-fence.js",
     "package/dist/terminal-sync.d.ts",
     "package/dist/terminal-sync.js",
     "package/dist/transport-backend.d.ts",

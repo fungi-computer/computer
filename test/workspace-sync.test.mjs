@@ -1,5 +1,6 @@
 import { setImmediate } from "node:timers";
-/* global ReadableStream, TextEncoder, EventTarget, Event */
+import { setTimeout as sleep } from "node:timers/promises";
+/* global console, ReadableStream, TextEncoder, EventTarget, Event */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -16,6 +17,10 @@ import {
 } from "@fungi.computer/capnweb";
 import { computerTransportBackend } from "../dist/transport-backend.js";
 import { createWorkspaceFilesPort } from "../dist/files.js";
+import { fromNodeSqlite } from "@fungi.computer/watchdog/node-sqlite";
+import { attachedBackendId } from "../dist/computer-backends.js";
+import { PendingPulls, PullPendingTracker } from "../dist/pull-pending.js";
+import { RuntimeRecovery } from "../dist/runtime-recovery.js";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 let directory, Workspace;
@@ -393,12 +398,15 @@ async function runCommand({
   persistent = false,
   replaced = false,
   dispatchFailure = false,
+  db = new DatabaseSync(":memory:"),
+  failures = 1,
+  options = {},
+  after: afterCommand,
 } = {}) {
   const failure =
     error === "WebSocket connection failed."
       ? await socketFailure()
       : new Error(error);
-  const db = new DatabaseSync(":memory:");
   const storage = {
     sql: {
       exec(query, ...bindings) {
@@ -450,7 +458,7 @@ async function runCommand({
             },
             async fetchChanges() {
               pulls++;
-              if (persistent || pulls === 1) fail();
+              if (persistent || pulls <= failures) fail();
               return {
                 openFilesFlushed: true,
                 currentCursor: { rev: 1, path: null },
@@ -492,11 +500,14 @@ async function runCommand({
       };
     },
   };
-  const workspace = new Workspace({
-    storage,
-    backends: [computerTransportBackend(backend)],
-    defaultBackend: "vm",
-  });
+  const open = (extra) =>
+    new Workspace({
+      storage,
+      backends: [computerTransportBackend(backend)],
+      defaultBackend: "vm",
+      ...extra,
+    });
+  const workspace = open(options);
   try {
     await workspace.fs.mkdir("/workspace", { recursive: true });
     let result, failure;
@@ -515,6 +526,7 @@ async function runCommand({
     } catch (cause) {
       if (cause.code !== "ENOENT") throw cause;
     }
+    await afterCommand?.({ workspace, open, db });
     return { result, failure, content, connections, commands, pulls };
   } finally {
     await workspace.close();
@@ -1105,3 +1117,161 @@ test(
     }
   },
 );
+
+/** One Computer object's life over `db`: its tracker and the alarm it arms. */
+function computerObject(db) {
+  const object = { alarm: null };
+  object.tracker = new PullPendingTracker(fromNodeSqlite(db), async (due) => {
+    object.alarm = Math.min(object.alarm ?? Infinity, due);
+  });
+  /** Fire the alarm as the platform does, until nothing arms it again. */
+  object.fire = async (retry) => {
+    while (object.alarm !== null) {
+      await sleep(Math.max(0, object.alarm - Date.now()));
+      object.alarm = null;
+      await object.tracker.runDue(retry);
+    }
+  };
+  return object;
+}
+const quickRetry = { initialDelayMs: 5, maxDelayMs: 5, maxAttempts: 2 };
+
+test("a failed copy survives a restart of the Computer object and lands", async () => {
+  const db = new DatabaseSync(":memory:");
+  const first = computerObject(db);
+  await runCommand({
+    db,
+    failures: 2,
+    options: { retryScheduler: first.tracker.scheduler, retry: quickRetry },
+    after: async ({ open }) => {
+      assert.notEqual(first.alarm, null, "the retry is armed as an alarm");
+      // The object is gone; the platform delivers its alarm to a new one.
+      const next = computerObject(db);
+      next.alarm = first.alarm;
+      const workspace = open({
+        retryScheduler: next.tracker.scheduler,
+        retry: quickRetry,
+      });
+      try {
+        await next.fire((backend) => workspace.retryPendingSync(backend));
+        assert.equal(
+          await workspace.fs.readFile("/workspace/pushed.txt", "utf8"),
+          "pushed revision\n",
+        );
+        assert.equal(await next.tracker.scheduler.get("vm"), undefined);
+      } finally {
+        await workspace.close();
+      }
+    },
+  });
+});
+
+test("an alarm on an emptied Computer leaves its storage empty", async () => {
+  const db = new DatabaseSync(":memory:");
+  const object = computerObject(db);
+  await object.tracker.runDue(() => assert.fail("nothing is due"));
+  assert.equal(object.alarm, null);
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_master").all(), []);
+});
+
+test("a copy that keeps failing is retried with backoff, then told with its cause", async () => {
+  const db = new DatabaseSync(":memory:");
+  const object = computerObject(db);
+  let attempts = 0;
+  await runCommand({
+    db,
+    persistent: true,
+    error: "Sync permission denied",
+    options: { retryScheduler: object.tracker.scheduler, retry: quickRetry },
+    after: async ({ workspace }) => {
+      await object.fire((backend) => {
+        attempts++;
+        return workspace.retryPendingSync(backend);
+      });
+      assert.equal(attempts, 2);
+      const recovery = new RuntimeRecovery(fromNodeSqlite(db));
+      assert.equal(
+        recovery.reason("vm", "original-runtime"),
+        "Files your last command wrote were not copied back to the Workspace: Sync permission denied.",
+      );
+      // A later sync that works copies them, and nothing is left to tell.
+      recovery.leftUnsaved("vm", "original-runtime", null);
+      assert.equal(recovery.reason("vm", "original-runtime"), undefined);
+    },
+  });
+});
+
+test("a copy still pending when another runtime starts is told once", async () => {
+  const db = new DatabaseSync(":memory:");
+  const storage = fromNodeSqlite(db);
+  const backing = { kind: "on-box-vm", id: "vm", hostId: "host" };
+  const id = attachedBackendId(backing);
+  new PendingPulls(storage).save({
+    backend: id,
+    runtimeId: "first",
+    attempt: 1,
+    notBefore: 0,
+  });
+  const recovery = new RuntimeRecovery(storage);
+  const start = (runtimeId) =>
+    recovery.started({
+      backing,
+      runtimeId,
+      recoveredFrom: { reason: "destroyed" },
+    });
+  start("second");
+  assert.match(
+    recovery.reason(id, "second"),
+    /not copied back to the Workspace: the Computer was replaced/,
+  );
+  // A pull from the new runtime does not bring the old one's files.
+  recovery.leftUnsaved(id, "second", null);
+  assert.match(recovery.reason(id, "second"), /not copied back/);
+  start("third");
+  assert.doesNotMatch(recovery.reason(id, "third") ?? "", /not copied back/);
+});
+
+test("a Computer's files that were not saved leave a line with its ids and a count, never a name", async (t) => {
+  const { reportCatchFailure, UnsavedFilesLog } = await tsImport(
+    "../src/failure.ts",
+    import.meta.url,
+  );
+  const ids = { computerId: "computer_one", vmId: "a".repeat(64) };
+  const lines = [];
+  t.mock.method(console, "error", (...parts) =>
+    lines.push(parts.map(String).join(" ")),
+  );
+  reportCatchFailure(
+    "workspace.pull",
+    new TypeError("cannot read private.txt"),
+    ids,
+  );
+  const log = new UnsavedFilesLog(() => ids);
+  const files = { paths: ["private.txt"], total: 1 };
+  log.left("vm", "runtime_one", files);
+  // Every pull reports the list again: only a change is worth a line.
+  log.left("vm", "runtime_one", files);
+  log.left("vm", "runtime_one", { ...files, total: 3, failed: 2 });
+  log.left("vm", "runtime_one", null);
+  log.left("vm", "runtime_one", files);
+  const [failed, ...unsaved] = lines;
+  assert.match(
+    failed,
+    /"operation":"workspace.pull","computerId":"computer_one","vmId":"a{64}","failureKind":"Error","errorName":"TypeError"/u,
+  );
+  const line = {
+    event: "computer_files_unsaved",
+    level: "error",
+    ...ids,
+    runtimeId: "runtime_one",
+  };
+  assert.deepEqual(
+    unsaved.map((text) => JSON.parse(text)),
+    [
+      { ...line, total: 1, failed: 0 },
+      { ...line, total: 3, failed: 2 },
+      { ...line, total: 1, failed: 0 },
+    ],
+  );
+  assert.doesNotMatch(lines.join(), /private/u);
+});

@@ -3,9 +3,9 @@ import test from "node:test";
 import {
   ComputerContainersPausedError,
   computerContainerSleepAfterMs,
-  assertComputerContainersEnabled,
   configureComputerContainer,
   hostedComputerContainersPaused,
+  reconnectWhilePaused,
 } from "../dist/container-policy.js";
 import {
   boundedRuntimeMs,
@@ -66,21 +66,36 @@ test("the platform inactivity timeout is a one hour backstop, raised only for Ke
   assert.equal(computerContainerSleepAfterMs, 10 * 60 * 1_000);
 });
 
-test("the container kill switch refuses before configuring a container", async () => {
-  let configured = false;
+test("while paused, nothing starts and a running Computer still answers", async () => {
+  const running = async () => ({ running: true, runtimeId: "runtime-one" });
+  const stopped = async () => ({ running: false, runtimeId: null });
+  assert.deepEqual(await reconnectWhilePaused("start", running), {
+    runtimeId: "runtime-one",
+  });
+  for (const [action, state] of [
+    ["start", stopped],
+    ["restart", running],
+  ])
+    await assert.rejects(
+      reconnectWhilePaused(action, state),
+      ComputerContainersPausedError,
+    );
+  // An owner whose line holds starts is asked; a restart never waits.
+  const asked = async () => {
+    throw new Error("kept in line");
+  };
+  await assert.rejects(reconnectWhilePaused("start", stopped, asked), {
+    message: "kept in line",
+  });
   await assert.rejects(
-    async () => assertComputerContainersEnabled("paused"),
+    reconnectWhilePaused("restart", running, asked),
     ComputerContainersPausedError,
   );
-  assert.equal(configured, false);
 });
 
-test("an unrecognized kill switch value fails closed", async () => {
+test("an unrecognized kill switch value fails closed", () => {
   assert.equal(hostedComputerContainersPaused("unexpected"), true);
-  assert.throws(
-    () => assertComputerContainersEnabled("unexpected"),
-    ComputerContainersPausedError,
-  );
+  assert.equal(hostedComputerContainersPaused(undefined), false);
 });
 
 async function assertConfiguredComputerBounds(configPath) {

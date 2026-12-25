@@ -53,7 +53,12 @@ test("host refusal and network failure are not relabeled as timeouts", async (t)
   t.mock.method(globalThis, "fetch", async () => {
     throw offline;
   });
-  await assert.rejects(host.destroy(), (cause) => cause === offline);
+  await assert.rejects(host.destroy(), (cause) => {
+    assert.equal(cause.name, "OnBoxVmUnreachableError");
+    assert.equal(cause.operation, "destroy");
+    assert.equal(cause.cause, offline);
+    return true;
+  });
 });
 
 test("a host refusal carries its typed code, and an untyped one carries none", async (t) => {
@@ -85,6 +90,17 @@ test("inventory uses the same deadline and preserves its host-wide signed GET", 
     return globalThis.Response.json([]);
   });
   assert.deepEqual(await host.inventory(), []);
+});
+
+test("the host's room comes with its inventory; a host that names none sets no number", async (t) => {
+  const answer = (headers) =>
+    t.mock.method(globalThis, "fetch", async () =>
+      globalThis.Response.json([], { headers }),
+    );
+  answer({ "x-computer-vm-starts-left": "3" });
+  assert.deepEqual(await host.room(), { vms: [], startsLeft: 3 });
+  answer({});
+  assert.deepEqual(await host.room(), { vms: [], startsLeft: null });
 });
 
 test("the deadline covers successful and error response bodies, not only headers", async (t) => {

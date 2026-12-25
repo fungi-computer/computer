@@ -1,5 +1,6 @@
 /* global console */
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { URL } from "node:url";
@@ -17,6 +18,91 @@ import {
   vaultExecutionHooks,
   withVaultExecution,
 } from "../dist/vault-references.js";
+import { toolCatalog } from "../container/tools/manifest.mjs";
+
+/**
+ * Where each download host in the tools manifest sends the client next, checked
+ * by hand: null serves the file itself. A tool from a new host has to be looked
+ * at here, because a redirect target must be on the gate's list too.
+ */
+const nextHop = new Map([
+  ["registry.npmjs.org", null],
+  ["static.rust-lang.org", null],
+  [
+    "go.dev",
+    (url) =>
+      new URL(url.pathname.replace("/dl/", "/go/"), "https://dl.google.com"),
+  ],
+]);
+const decideDownload = (url, method = "GET") =>
+  decideComputerEgress({ method, headers: new globalThis.Headers() }, url);
+
+test("the gate lets every tool that fungi-tools installs through, redirects included", async () => {
+  const downloads = Object.entries(toolCatalog).flatMap(([name, tool]) =>
+    (tool.archives ?? []).map((archive) => [name, new URL(archive.url)]),
+  );
+  assert.ok(downloads.length > 0);
+  for (const [name, url] of downloads) {
+    assert.deepEqual(decideDownload(url), { kind: "public" }, `${name} ${url}`);
+    const next = nextHop.get(url.hostname);
+    assert.notEqual(
+      next,
+      undefined,
+      `${name}: look up where ${url.hostname} redirects and add it to nextHop`,
+    );
+    if (next)
+      assert.deepEqual(
+        decideDownload(next(url)),
+        { kind: "public" },
+        `${name} ${next(url)}`,
+      );
+  }
+  // pnpm installs from its lockfile: a tarball from elsewhere names its URL there.
+  for (const [name, tool] of Object.entries(toolCatalog)) {
+    if (tool.recipe !== "pnpm") continue;
+    const lock = await readFile(
+      new URL(`../container/tools/${name}/pnpm-lock.yaml`, import.meta.url),
+      "utf8",
+    );
+    for (const [url] of lock.matchAll(/https?:\/\/[^\s,'"}]+\.t(?:ar\.)?gz/gu))
+      assert.deepEqual(decideDownload(new URL(url)), { kind: "public" }, url);
+  }
+});
+
+test("Go and Cargo fetch modules and crates; nothing else on those hosts opens", () => {
+  for (const url of [
+    "https://proxy.golang.org/rsc.io/quote/@v/v1.5.2.zip",
+    "https://storage.googleapis.com/proxy-golang-org-prod/39df-github.com:aws:aws-sdk-go-v1.55.0.zip?Expires=1&Signature=a%2Bb",
+    "https://sum.golang.org/lookup/rsc.io/quote@v1.5.2",
+    "https://index.crates.io/config.json",
+    "https://index.crates.io/se/rd/serde",
+    "https://static.crates.io/crates/serde/serde-1.0.200.crate",
+  ]) {
+    assert.deepEqual(decideDownload(new URL(url)), { kind: "public" }, url);
+    assert.deepEqual(
+      decideDownload(new URL(url), "POST"),
+      { kind: "denied", reason: "method" },
+      url,
+    );
+  }
+  for (const url of [
+    "https://go.dev/play/",
+    "https://go.dev/dl/../play/",
+    "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb",
+    "https://dl.google.com/go/%2e%2e/linux/chrome.deb",
+    "https://storage.googleapis.com/another-bucket/file",
+    "https://storage.googleapis.com/proxy-golang-org-prod-other/file",
+    "https://another-bucket.storage.googleapis.com/proxy-golang-org-prod/file",
+    "https://static.rust-lang.org/rustup/rustup-init.sh",
+    "https://sub.static.rust-lang.org/dist/file",
+    "http://go.dev/dl/go1.27.4.linux-amd64.tar.gz",
+  ])
+    assert.deepEqual(
+      decideDownload(new URL(url)),
+      { kind: "denied", reason: "origin" },
+      url,
+    );
+});
 
 // A host's own Git as one host entry: origin plus the grammar its door serves.
 const host = {
@@ -292,6 +378,7 @@ test("a reference names its owner, Agent, secret and command, and ends with it",
       source: "computer",
       operation: "computer.vault-grants",
       failureKind: "Error",
+      errorName: "Error",
     });
     assert.equal(String(reported[0][1]).includes("owner unavailable"), false);
     assert.throws(() =>

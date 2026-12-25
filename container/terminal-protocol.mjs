@@ -30,13 +30,20 @@ export function parseResize(text) {
 export class ReplayRing {
   #chunks = [];
   #bytes = 0;
+  #pushed = 0;
   #limit;
 
   constructor(limit) {
     this.#limit = limit;
   }
 
+  /** The stream offset of the oldest byte still kept. */
+  get start() {
+    return this.#pushed - this.#bytes;
+  }
+
   push(chunk) {
+    this.#pushed += chunk.byteLength;
     this.#chunks.push(chunk);
     this.#bytes += chunk.byteLength;
     while (this.#bytes > this.#limit && this.#chunks.length > 0) {

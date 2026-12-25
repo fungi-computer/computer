@@ -69,11 +69,12 @@ runtime itself does not own Team roles or billing.
 SQLite provider. Files belong to that workspace, not to a running shell process.
 A file read can work with no available execution backend.
 
-[Operation contracts](../computer-contract/README.md), in their own package,
-declare discovery, bounded file reads/writes, directories, command execution,
-processes and port exposure. The [Files adapter](src/files.ts) implements the
-same read and compare/replace contract for Agent tools. Failed containment,
-conflicting contents and reserved ports remain explicit errors.
+[Operation contracts](https://github.com/fungi-computer/computer-contract), in
+their own package, declare discovery, bounded file reads/writes, directories,
+command execution, processes and port exposure. The
+[Files adapter](src/files.ts) implements the same read and compare/replace
+contract for Agent tools. Failed containment, conflicting contents and reserved
+ports remain explicit errors.
 
 An execution request carries a replay key. The
 [operation record](src/operation-record.ts) admits the immutable input and
@@ -356,8 +357,8 @@ were saved in a hosted Computer. Do not copy its temporary output into source.
 
 ## Proof and reference
 
-[package.json](package.json) declares the private entrypoints `.` and `./files`,
-`./backing`, `./host-config`. Operation schemas come from
+[package.json](package.json) declares every entrypoint, including `.`,
+`./files`, `./backing` and `./host-config`. Operation schemas come from
 `@fungi.computer/computer-contract`. [Runtime proof](test/runtime-proof.mjs)
 checks native workspace operations and reconstruction.
 [Process proof](test/process-proof.mjs) checks retained process identity against
