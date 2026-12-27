@@ -1,5 +1,13 @@
 # @fungi.computer/computer
 
+## 0.29.4
+
+### Patch Changes
+
+- @fungi.computer/agar@0.54.2
+  - @fungi.computer/knapsack@0.6.13
+  - @fungi.computer/computer-contract@0.7.6
+
 ## 0.29.3
 
 ### Patch Changes
