@@ -44,5 +44,7 @@ export function createFleetComputers(owner: WatchdogSqliteOwner) {
     releaseSlot: slots.release,
     heldSlot: slots.held,
     runningCount: slots.count,
+    /** The running Computers beside this one. */
+    runningOthers: slots.others,
   };
 }

@@ -104,5 +104,5 @@ export function createFleetSlots(
       ),
     );
   };
-  return { ensure, count, reserve, release, held };
+  return { ensure, count, others, reserve, release, held };
 }

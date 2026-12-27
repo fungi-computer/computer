@@ -1,5 +1,21 @@
 # @fungi.computer/computer
 
+## 0.29.5
+
+### Patch Changes
+
+- Changes since 0.29.4:
+
+  - fix(computer): clone a public repository by the address people copy
+  - fix(computer): clone a public repository by the address people copy
+  - fix(hub): show the credit that is enough to start a Computer that owes
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.55.0
+  - @fungi.computer/knapsack@0.6.14
+  - @fungi.computer/computer-contract@0.7.7
+
 ## 0.29.4
 
 ### Patch Changes

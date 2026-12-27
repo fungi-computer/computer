@@ -92,15 +92,29 @@ export function egressHttpsUrl(url: URL): boolean {
   );
 }
 
+/**
+ * One smart-HTTP exchange with a repository. A read may leave `.git` off: the
+ * address a person copies from the browser has none. A push may not.
+ */
+const publicGitPath =
+  /^\/([A-Za-z0-9_.-]{1,128})\/([A-Za-z0-9_.-]{1,128}?)(\.git)?\/(info\/refs|git-upload-pack|git-receive-pack)$/;
+
+/**
+ * The one URL a `team-git` exchange is sent to: always the `.git` form, which
+ * GitLab would otherwise redirect to and Team custody requires.
+ */
+export function gitExchangeUrl(url: URL): URL {
+  const canonical = new URL(url);
+  canonical.pathname = url.pathname.replace(publicGitPath, "/$1/$2.git/$4");
+  return canonical;
+}
+
 function publicGitRoute(url: URL, method: string): PublicGitRoute | null {
   if (!publicGitHosts.has(url.hostname)) return null;
-  const match =
-    /^\/([A-Za-z0-9_.-]{1,128})\/([A-Za-z0-9_.-]{1,128})\.git\/(info\/refs|git-upload-pack|git-receive-pack)$/.exec(
-      url.pathname,
-    );
+  const match = publicGitPath.exec(url.pathname);
   const owner = match?.[1];
   const repository = match?.[2];
-  const endpoint = match?.[3];
+  const endpoint = match?.[4];
   if (owner === undefined || repository === undefined || endpoint === undefined)
     return null;
   const exchange = (service: "git-upload-pack" | "git-receive-pack") =>
@@ -114,7 +128,9 @@ function publicGitRoute(url: URL, method: string): PublicGitRoute | null {
   const access = exchange("git-upload-pack")
     ? ("read" as const)
     : // Only a Team's GitHub connection can push; other hosts stay read-only.
-      host === "github.com" && exchange("git-receive-pack")
+      host === "github.com" &&
+        match?.[3] !== undefined &&
+        exchange("git-receive-pack")
       ? ("push" as const)
       : null;
   if (access === null) return null;
