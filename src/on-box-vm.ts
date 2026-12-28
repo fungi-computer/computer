@@ -252,7 +252,13 @@ export type OnBoxVmOperation =
 const vmSshCertificateSchema = z.strictObject({
   certificate: z.string().min(1).max(4_096),
   serial: z.string().regex(/^\d{1,20}$/u),
-  hostKey: z.string().min(1).max(1_024),
+  // The host sends its `.pub` line, comment (the VM id) and all. A known_hosts
+  // entry takes the key type and key only, and installed CLIs accept no more.
+  hostKey: z
+    .string()
+    .max(1_024)
+    .regex(/^ssh-ed25519 [A-Za-z0-9+/]+={0,2}(?: [^\r\n]*)?$/u)
+    .transform((line) => line.split(" ", 2).join(" ")),
 });
 export type OnBoxVmSshCertificate = z.infer<typeof vmSshCertificateSchema>;
 

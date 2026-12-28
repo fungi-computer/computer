@@ -1,5 +1,13 @@
 # @fungi.computer/computer
 
+## 0.29.11
+
+### Patch Changes
+
+- Changes since 0.29.10:
+
+  - fix(computer): accept the host key line a vm host really sends
+
 ## 0.29.10
 
 ### Patch Changes

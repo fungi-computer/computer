@@ -186,7 +186,11 @@ test("an SSH certificate is a signed POST for this VM, and a host refusal keeps 
     serial: "42",
     hostKey: "ssh-ed25519 AAAAhost",
   };
-  let reply = globalThis.Response.json(certificate);
+  // The host's line carries the VM id as its comment; the Hub drops it.
+  let reply = globalThis.Response.json({
+    ...certificate,
+    hostKey: `${certificate.hostKey} ${"a".repeat(64)}`,
+  });
   t.mock.method(globalThis, "fetch", async (url, init) => {
     calls.push({
       url,
