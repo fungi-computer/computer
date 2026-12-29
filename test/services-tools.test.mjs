@@ -6,6 +6,7 @@ import {
   ComputerServiceNotFoundError,
   computerServiceViewSchema,
   serviceListOutputSchema,
+  serviceRemoveOutputSchema,
 } from "@fungi.computer/computer-contract";
 import { ComputerServiceInventory } from "../dist/services.js";
 import { ComputerServicesApplyError } from "../dist/services-apply.js";
@@ -55,6 +56,7 @@ function fixture({ awake = true, live = {} } = {}) {
   const runtime = {
     awake: () => Promise.resolve(state.awake),
     report: (failed) => reported.push(failed),
+    unapplied: () => undefined,
     run: (command) => {
       commands.push(command);
       if (state.fail !== null) return Promise.resolve(state.fail);
@@ -284,14 +286,41 @@ test("a service that would not stop fails its own operation, never another servi
     stdout: "",
     stderr: JSON.stringify({ failed: [stuck] }),
   };
-  await assert.rejects(
-    removeService(f.inventory, runtime, "web"),
-    (error) =>
-      error instanceof ComputerServicesApplyError &&
-      error.service === "web" &&
-      error.message.includes("Computer service web") &&
-      error.message.includes("still running after TERM and KILL"),
+  const removed = await removeService(f.inventory, runtime, "web");
+  assert.equal(removed.removed, true);
+  assert.deepEqual(removed.notStopped, { reason: "stuck" });
+});
+
+test("a Computer lost while a removal applies keeps the removal, says so and still answers", async () => {
+  const f = fixture();
+  await declareService(f.inventory, f.runtime, web, "agent");
+  const unapplied = [];
+  const lost = new Error("WebSocket closed during Computer backend RPC");
+  const runtime = {
+    ...f.runtime,
+    run: () => {
+      // The removal is already durable when the apply reaches the runtime.
+      assert.equal(f.inventory.get("web"), undefined);
+      f.state.awake = false;
+      return Promise.reject(lost);
+    },
+    unapplied: (cause) => {
+      unapplied.push(cause);
+      return "incident-1";
+    },
+  };
+  const removed = serviceRemoveOutputSchema.parse(
+    await removeService(f.inventory, runtime, "web"),
   );
+  assert.deepEqual(removed, {
+    name: "web",
+    removed: true,
+    notStopped: { reason: "unreachable", ref: "incident-1" },
+  });
+  assert.deepEqual(unapplied, [lost]);
+  assert.deepEqual(await listServices(f.inventory, runtime), { services: [] });
+  const next = await declareService(f.inventory, f.runtime, web, "agent");
+  assert.equal(next.name, "web");
 });
 
 test("a port another owner holds refuses the declaration before anything runs", async () => {

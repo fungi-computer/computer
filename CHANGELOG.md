@@ -1,5 +1,21 @@
 # @fungi.computer/computer
 
+## 0.29.18
+
+### Patch Changes
+
+- Changes since 0.29.17:
+
+  - fix(computer): say a removed service's copy may still run, with a closed
+    reason
+  - fix(computer): answer a service removal whose stop failed
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.59.5
+  - @fungi.computer/computer-contract@0.7.18
+  - @fungi.computer/knapsack@0.6.25
+
 ## 0.29.17
 
 ### Patch Changes

@@ -1696,6 +1696,20 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
    * declared services back. One apply runs at a time, in start order; a
    * failure is logged with its cause and leaves the next start to try again.
    */
+  /**
+   * A saved service change did not reach the running Computer. An owner with
+   * incident references returns one for the caller to quote.
+   */
+  protected serviceChangeUnapplied(cause: unknown): string | undefined {
+    Effect.runSync(
+      Effect.logError(
+        "Computer service change was saved but not applied",
+        Redacted.make(cause),
+      ),
+    );
+    return undefined;
+  }
+
   /** The declared services' view of this Computer: awake or not, and a command run on it. */
   #servicesRuntime(backend?: string): ServicesRuntime {
     return {
@@ -1728,6 +1742,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
           }),
         );
       },
+      unapplied: (cause) => this.serviceChangeUnapplied(cause),
     };
   }
 

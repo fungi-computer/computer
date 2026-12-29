@@ -5,11 +5,14 @@ import {
   maximumProcessLogLines,
   serviceLogsOutputSchema,
   type serviceListOutputSchema,
+  type serviceRemoveOutputSchema,
 } from "@fungi.computer/computer-contract";
 import { z } from "zod";
 import {
   applyDeclaredServices,
+  ComputerServicesApplyError,
   ComputerServicesCommandError,
+  servicesFailureOf,
   type FailedComputerService,
   type ServicesCommandResult,
 } from "./services-apply.js";
@@ -26,6 +29,11 @@ export type ServicesRuntime = Readonly<{
   run: (command: string) => Promise<ServicesCommandResult>;
   /** Record a service that could not be stopped or started, by name. */
   report: (failed: FailedComputerService) => void;
+  /**
+   * Record why a saved change could not be applied to the running Computer,
+   * and return the owner's incident reference when it keeps one.
+   */
+  unapplied: (cause: unknown) => string | undefined;
 }>;
 
 export type ComputerServiceView = z.output<typeof computerServiceViewSchema>;
@@ -156,14 +164,40 @@ export async function restartService(
   return viewOf(inventory, runtime, service);
 }
 
-/** `remove_service`: forget it, stopping it if the Computer is awake. */
+/** Why an apply failed, as a closed set: command output stays in the log. */
+function notStoppedReason(cause: unknown, name: string) {
+  if (!(cause instanceof ComputerServicesApplyError)) return "unreachable";
+  const { failure } = servicesFailureOf(cause.result, name);
+  return failure === "other" && cause.result.status === "timeout"
+    ? "timeout"
+    : failure;
+}
+
+/**
+ * `remove_service`: forget it, stopping it if the Computer is awake. The
+ * removal is durable first, so a failed stop is part of the answer, never a
+ * refusal of the removal. Until the Computer next restarts, the running copy
+ * may keep running or restart; the next start applies what is declared.
+ */
 export async function removeService(
   inventory: ComputerServiceInventory,
   runtime: ServicesRuntime,
   name: string,
-): Promise<{ name: string; removed: true }> {
+): Promise<z.output<typeof serviceRemoveOutputSchema>> {
   inventory.remove(name);
-  await applyWhileAwake(inventory, runtime, name);
+  try {
+    await applyWhileAwake(inventory, runtime, name);
+  } catch (cause) {
+    const ref = runtime.unapplied(cause);
+    return {
+      name,
+      removed: true,
+      notStopped: {
+        reason: notStoppedReason(cause, name),
+        ...(ref !== undefined && { ref }),
+      },
+    };
+  }
   return { name, removed: true };
 }
 
