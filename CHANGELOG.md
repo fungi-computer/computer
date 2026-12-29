@@ -1,5 +1,11 @@
 # @fungi.computer/computer
 
+## 0.29.13
+
+### Patch Changes
+
+- @fungi.computer/seam@0.2.36
+
 ## 0.29.12
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "@fungi.computer/computer",
-  "version": "0.29.12",
+  "version": "0.29.13",
   "author": "Levi <levi@technomancy.dev>",
   "description": "Cloudflare Computer host for one durable Fungi Computer",
   "type": "module",
@@ -90,7 +90,7 @@
     "@fungi.computer/cloudflare-computer": "0.2.1-fungi.16",
     "@fungi.computer/cordyceps": "0.5.7",
     "@fungi.computer/knapsack": "0.6.20",
-    "@fungi.computer/seam": "0.2.35",
+    "@fungi.computer/seam": "0.2.36",
     "@fungi.computer/watchdog": "0.5.2",
     "@fungi.computer/computer-contract": "0.7.13",
     "effect": "4.0.2",
