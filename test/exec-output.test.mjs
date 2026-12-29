@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { TextEncoder } from "node:util";
 
-import { boundExecStream } from "../dist/exec-output.js";
+import { boundExecStream, passRedaction } from "../dist/exec-output.js";
+import { ProcessLogTail } from "../dist/process-inventory.js";
 import { execOutputSchema } from "@fungi.computer/computer-contract";
 
 for (const stream of ["stdout", "stderr"]) {
@@ -38,4 +39,50 @@ test("a stream within the bound is returned whole", () => {
     value: "ok",
     truncation: [],
   });
+});
+
+test("a command's output never keeps the pass it was handed", () => {
+  const pass = `wgp.team.${"a".repeat(64)}`;
+  const env = {
+    GIT_CONFIG_VALUE_0: `Authorization: Bearer ${pass}`,
+    FUNGI_GIT_REMOTE: "https://hub.example/r.git",
+  };
+  assert.equal(
+    passRedaction(env)(
+      `${env.GIT_CONFIG_VALUE_0}\n${pass} ${env.FUNGI_GIT_REMOTE}`,
+    ),
+    "Authorization: Bearer [redacted]\n[redacted] https://hub.example/r.git",
+  );
+  assert.equal(passRedaction(undefined)(pass), pass);
+});
+
+test("a background process's log never keeps the pass, even split between writes", () => {
+  const pass = `wgp.team.${"b".repeat(64)}`;
+  const tail = new ProcessLogTail(
+    passRedaction({
+      GIT_CONFIG_VALUE_0: `Authorization: Bearer ${pass}`,
+    }),
+  );
+  tail.push(`one ${pass}\ntwo ${pass.slice(0, 20)}`);
+  tail.push(`${pass.slice(20)}\nthree ${pass}`);
+  assert.deepEqual(tail.snapshot().lines, [
+    "one [redacted]",
+    "two [redacted]",
+    "three [redacted]",
+  ]);
+});
+
+test("a long line cut near its limit keeps no part of a pass", () => {
+  const pass = `wgp.team.${"c".repeat(56)}`;
+  const tail = new ProcessLogTail(
+    passRedaction({
+      GIT_CONFIG_VALUE_0: `Authorization: Bearer ${pass}`,
+    }),
+  );
+  // The pass starts just inside the shown part and arrives in two writes.
+  tail.push(`${"x".repeat(1_940)}${pass.slice(0, 62)}`);
+  tail.push(`${pass.slice(62)}${"y".repeat(9_000)}`);
+  tail.push("z\n");
+  const [line] = tail.snapshot().lines;
+  assert.equal(line, `${"x".repeat(1_940)}[redacted]${"y".repeat(50)}`);
 });

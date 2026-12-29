@@ -6,6 +6,8 @@ import test from "node:test";
 import { URL } from "node:url";
 import { fromNodeSqlite } from "@fungi.computer/watchdog/node-sqlite";
 import {
+  computerEgressDenied,
+  computerEgressRefusalHeader,
   decideComputerEgress,
   originGitRequest,
   sameOriginHttps,
@@ -452,3 +454,74 @@ test("the reference subject migration preserves outstanding Agent references", a
     db.close();
   }
 });
+
+const refusals = {
+  origin:
+    "This address is not allowed. A Computer reaches only package registries, listed download hosts and, where this host offers it, public Git, all over HTTPS. To read a web page, use the web.fetch tool, or cloudBrowser if the page needs JavaScript.",
+  method:
+    "Commands on a Computer can't send data to this address. To act on a website, use cloudBrowser.",
+  references:
+    "This request carries more than one stored secret reference. Send one secret in each request.",
+  "invalid-url": "The request's URL could not be read. Check the address.",
+  "globally-disabled":
+    "The operator of this host has turned outside internet access off for every Computer. This Computer's own switch cannot turn it on; try again once the operator turns it back on.",
+  "team-disabled":
+    "The operator of this host has turned outside internet access off for this Team. This Computer's own switch cannot turn it on; contact the operator.",
+  "computer-disabled":
+    "Internet access is turned off for this Computer. A person can turn it on in Settings → Computers → Internet access.",
+  "policy-unavailable":
+    "The host hit an internal error while checking or sending this request. Try again; after a push, check the remote first.",
+  "upstream-unavailable":
+    "The address is allowed, but the site could not be reached. Try again later.",
+  "git-pass-required":
+    "Only an Agent's own command that was given this GitHub repository may push to it from a Computer. Ask an Agent with access to push.",
+  "build-git-route":
+    "An App build can only read (clone or fetch) a repository at this address.",
+  "no-live-build":
+    "No running App build on this Computer may read this repository. Start the build again.",
+  "lane-not-offered:vault":
+    "This host does not send stored secrets from a Computer.",
+  "lane-not-offered:team-git":
+    "This host does not offer Git for outside repositories from a Computer. For a public GitHub repository, download its archive instead.",
+  "vault-reference":
+    "This stored secret reference was not given to a command that is still running. Run the command again to get a fresh one.",
+  "vault-placement":
+    "A stored secret reference cannot be in the URL path. Put it in a header or a query parameter.",
+  "vault-too_large":
+    "The request or its reply is larger than a stored secret request allows.",
+  "vault-denied":
+    "This stored secret may not be used for this request. Check which sites it is for and who it is given to.",
+  "vault-revoked":
+    "Access to this stored secret was removed. A person has to give it again.",
+  "vault-grantor_lost_authority":
+    "The person who gave this stored secret may no longer give it. Someone else has to.",
+  "vault-reconnect_required":
+    "This connection has to be signed in again by a person.",
+  "vault-pending": "This connection's sign-in is not finished yet.",
+  "vault-rate_limited":
+    "The service's rate limit refused this request. Retry later.",
+  "vault-invalid_response":
+    "The service sent a reply that cannot be passed on, such as a redirect. Check the address.",
+  "vault-unavailable":
+    "The stored secret's service is unavailable. Try again later.",
+  "vault-outcome_unknown":
+    "The request was sent, but whether it ran is unknown. Check the service before trying again.",
+  "vault-unsupported": "The stored secret's request was refused (unsupported).",
+};
+
+for (const [decision, text] of Object.entries(refusals))
+  test(`a ${decision} refusal names its cause and code`, async (context) => {
+    const log = context.mock.method(console, "info", () => undefined);
+    const response = computerEgressDenied({
+      computerId: "computer",
+      teamId: null,
+      host: "example.com",
+      method: "GET",
+      status: 403,
+      decision,
+    });
+    assert.equal(response.status, 403);
+    assert.equal(response.headers.get(computerEgressRefusalHeader), decision);
+    assert.equal(await response.text(), `Computer egress denied: ${text}\n`);
+    assert.equal(JSON.parse(log.mock.calls[0].arguments[0]).decision, decision);
+  });

@@ -24,7 +24,7 @@ export type ComputerEgressDecision =
   | Readonly<{ kind: "origin-git" }>
   | Readonly<{
       kind: "denied";
-      reason: "origin" | "method" | "path" | "references";
+      reason: "origin" | "method" | "references";
     }>;
 
 const publicGitHosts = new Set(["github.com", "gitlab.com", "codeberg.org"]);
@@ -376,9 +376,130 @@ export function recordComputerEgress(event: ComputerEgressEvent): void {
   console.info(JSON.stringify(event));
 }
 
-/** The policy refusal every host returns; the reason stays in the log. */
+/** Why a host refused one outbound request: the closed code that the log, the
+ * response header and the response text all come from. `vault-` carries the
+ * secret owner's own refusal code. */
+export type ComputerEgressRefusal =
+  | Extract<ComputerEgressDecision, { kind: "denied" }>["reason"]
+  | Extract<PublicLaneDecision, { kind: "denied" }>["reason"]
+  | "invalid-url"
+  | "policy-unavailable"
+  | "upstream-unavailable"
+  | "git-pass-required"
+  | "build-git-route"
+  | "no-live-build"
+  | `lane-not-offered:${ComputerEgressDecision["kind"]}`
+  | `vault-${string}`;
+
+/** The response header that carries the refusal code. */
+export const computerEgressRefusalHeader = "x-fungi-egress-reason";
+
+type NamedRefusal = Exclude<
+  ComputerEgressRefusal,
+  `lane-not-offered:${string}` | `vault-${string}`
+>;
+
+const refusalTexts = {
+  origin:
+    "This address is not allowed. A Computer reaches only package registries, listed download hosts and, where this host offers it, public Git, all over HTTPS. To read a web page, use the web.fetch tool, or cloudBrowser if the page needs JavaScript.",
+  method:
+    "Commands on a Computer can't send data to this address. To act on a website, use cloudBrowser.",
+  references:
+    "This request carries more than one stored secret reference. Send one secret in each request.",
+  "invalid-url": "The request's URL could not be read. Check the address.",
+  "globally-disabled":
+    "The operator of this host has turned outside internet access off for every Computer. This Computer's own switch cannot turn it on; try again once the operator turns it back on.",
+  "team-disabled":
+    "The operator of this host has turned outside internet access off for this Team. This Computer's own switch cannot turn it on; contact the operator.",
+  "computer-disabled":
+    "Internet access is turned off for this Computer. A person can turn it on in Settings → Computers → Internet access.",
+  "policy-unavailable":
+    "The host hit an internal error while checking or sending this request. Try again; after a push, check the remote first.",
+  "upstream-unavailable":
+    "The address is allowed, but the site could not be reached. Try again later.",
+  "git-pass-required":
+    "Only an Agent's own command that was given this GitHub repository may push to it from a Computer. Ask an Agent with access to push.",
+  "build-git-route":
+    "An App build can only read (clone or fetch) a repository at this address.",
+  "no-live-build":
+    "No running App build on this Computer may read this repository. Start the build again.",
+} as const satisfies Record<NamedRefusal, string>;
+
+const vaultRefusalTexts: ReadonlyMap<string, string> = new Map([
+  [
+    "reference",
+    "This stored secret reference was not given to a command that is still running. Run the command again to get a fresh one.",
+  ],
+  [
+    "placement",
+    "A stored secret reference cannot be in the URL path. Put it in a header or a query parameter.",
+  ],
+  [
+    "too_large",
+    "The request or its reply is larger than a stored secret request allows.",
+  ],
+  [
+    "denied",
+    "This stored secret may not be used for this request. Check which sites it is for and who it is given to.",
+  ],
+  [
+    "revoked",
+    "Access to this stored secret was removed. A person has to give it again.",
+  ],
+  [
+    "grantor_lost_authority",
+    "The person who gave this stored secret may no longer give it. Someone else has to.",
+  ],
+  [
+    "reconnect_required",
+    "This connection has to be signed in again by a person.",
+  ],
+  ["pending", "This connection's sign-in is not finished yet."],
+  [
+    "rate_limited",
+    "The service's rate limit refused this request. Retry later.",
+  ],
+  [
+    "invalid_response",
+    "The service sent a reply that cannot be passed on, such as a redirect. Check the address.",
+  ],
+  [
+    "unavailable",
+    "The stored secret's service is unavailable. Try again later.",
+  ],
+  [
+    "outcome_unknown",
+    "The request was sent, but whether it ran is unknown. Check the service before trying again.",
+  ],
+]);
+
+function isNamedRefusal(refusal: string): refusal is NamedRefusal {
+  return Object.hasOwn(refusalTexts, refusal);
+}
+
+function refusalText(refusal: ComputerEgressRefusal): string {
+  if (refusal.startsWith("vault-")) {
+    const code = refusal.slice("vault-".length);
+    return (
+      vaultRefusalTexts.get(code) ??
+      `The stored secret's request was refused (${code}).`
+    );
+  }
+  if (refusal === "lane-not-offered:vault")
+    return "This host does not send stored secrets from a Computer.";
+  if (refusal.startsWith("lane-not-offered:"))
+    return "This host does not offer Git for outside repositories from a Computer. For a public GitHub repository, download its archive instead.";
+  if (isNamedRefusal(refusal)) return refusalTexts[refusal];
+  throw new TypeError("Unknown Computer egress refusal");
+}
+
+/** The refusal every host returns: its cause in plain words, and the code. */
 export function computerEgressDenied(
-  input: Omit<ComputerEgressEvent, "event" | "lane" | "contentLength">,
+  input: Omit<
+    ComputerEgressEvent,
+    "event" | "lane" | "contentLength" | "decision"
+  > &
+    Readonly<{ decision: ComputerEgressRefusal }>,
 ): Response {
   recordComputerEgress({
     event: "computer.egress",
@@ -386,10 +507,16 @@ export function computerEgressDenied(
     lane: "denied",
     contentLength: null,
   });
-  return new Response("Computer egress denied by policy", {
-    status: input.status,
-    headers: { "Content-Type": "text/plain; charset=utf-8" },
-  });
+  return new Response(
+    `Computer egress denied: ${refusalText(input.decision)}\n`,
+    {
+      status: input.status,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        [computerEgressRefusalHeader]: input.decision,
+      },
+    },
+  );
 }
 
 /** Smart-HTTP transport headers plus the guest's own credential. */

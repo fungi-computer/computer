@@ -17,7 +17,7 @@ import {
   reconnectForSave,
   type RuntimeSaveLease,
 } from "./fleet/lifecycle.js";
-import { boundExecStream } from "./exec-output.js";
+import { boundExecStream, passRedaction } from "./exec-output.js";
 import {
   createComputerEnvironment,
   type ComputerCreateEnvironment,
@@ -550,11 +550,15 @@ async function exec(
     result.sync.status === "pending"
       ? `Computer command filesystem synchronization failed: ${result.sync.error}`
       : null;
-  const stdout = boundExecStream(result.stdout, "stdout");
+  // A command's stored output must not keep the pass it was handed.
+  const unprinted = passRedaction(execution?.carriage.env);
+  const stdout = boundExecStream(unprinted(result.stdout), "stdout");
   const stderr = boundExecStream(
-    synchronizationFailure === null
-      ? result.stderr
-      : `${synchronizationFailure}${result.stderr.length === 0 ? "" : `\n${result.stderr}`}`,
+    unprinted(
+      synchronizationFailure === null
+        ? result.stderr
+        : `${synchronizationFailure}${result.stderr.length === 0 ? "" : `\n${result.stderr}`}`,
+    ),
     "stderr",
   );
   return execOutputSchema.parse({
@@ -2940,6 +2944,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     let hooks: ComputerExecutionHostHooks | undefined;
     let dispatched = false;
     let run: WorkspaceRuntimeExecHandle<"utf8">;
+    let unprinted = passRedaction(undefined);
     try {
       // timeoutMs 0 disables computerd's default 320 s command deadline.
       const options: WorkspaceRuntimeExecOptions<"utf8"> = {
@@ -2956,6 +2961,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
           throw new Error("Computer host execution is unavailable");
         this.#executions.begin(invocation, backend, executionContext);
         const carriage = await hooks.open(invocation, executionContext);
+        unprinted = passRedaction(carriage.env);
         if (carriage.env !== undefined)
           options.env = { ...options.env, ...carriage.env };
         if (carriage.stdin !== undefined) options.stdin = carriage.stdin;
@@ -3001,7 +3007,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     } finally {
       this.#processStarts.delete(id);
     }
-    this.state.waitUntil(this.#watchProcess(id, run));
+    this.state.waitUntil(this.#watchProcess(id, run, unprinted));
     return admitted;
   }
 
@@ -3308,9 +3314,10 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   async #watchProcess(
     id: ComputerProcessId,
     run: WorkspaceRuntimeExecHandle<"utf8">,
+    unprinted: (text: string) => string,
   ): Promise<void> {
     try {
-      const tail = new ProcessLogTail();
+      const tail = new ProcessLogTail(unprinted);
       let lastSaved = 0;
       const settled = await drainProcessExit(run, (text) => {
         tail.push(text);

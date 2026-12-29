@@ -78,6 +78,12 @@ export type ProcessLogSnapshot = Readonly<{
 const maximumLogBytes = 64 * 1024;
 
 /**
+ * How much of an unfinished line is held past what is shown, so a secret that
+ * starts inside the shown part is still whole when its end arrives.
+ */
+const partialLineMargin = 4_096;
+
+/**
  * Keeps the last lines a process wrote, bounded by line count, line length
  * and total size. A partial last line is held until its newline arrives or
  * the snapshot is read.
@@ -86,18 +92,29 @@ export class ProcessLogTail {
   #lines: string[] = [];
   #partial = "";
   #truncated = false;
+  readonly #redact: (text: string) => string;
+  /** `redact` blanks what must not be retained, before any line is cut. */
+  constructor(redact: (text: string) => string = (text) => text) {
+    this.#redact = redact;
+  }
   /** Add a chunk of stdout or stderr text. */
   push(chunk: string): void {
-    const parts = (this.#partial + chunk).split("\n");
+    // The unfinished line is read again, so a secret split in two is seen whole.
+    const parts = this.#redact(this.#partial + chunk).split("\n");
     this.#partial = parts.pop() ?? "";
     for (const part of parts) this.#lines.push(clipLine(part));
-    this.#partial = clipLine(this.#partial);
+    this.#partial = this.#partial.slice(
+      0,
+      maximumProcessLogLineCharacters + partialLineMargin,
+    );
     this.#trim();
   }
   /** The retained lines, including any unfinished last line. */
   snapshot(): ProcessLogSnapshot {
     const lines =
-      this.#partial === "" ? this.#lines : [...this.#lines, this.#partial];
+      this.#partial === ""
+        ? this.#lines
+        : [...this.#lines, clipLine(this.#partial)];
     return {
       lines: lines.slice(-maximumProcessLogLines),
       truncated: this.#truncated,

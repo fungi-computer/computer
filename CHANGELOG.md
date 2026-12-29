@@ -1,5 +1,24 @@
 # @fungi.computer/computer
 
+## 0.29.19
+
+### Patch Changes
+
+- Changes since 0.29.18:
+
+  - fix: keep the send refusal true for a blocked address
+  - fix: tell agents why a computer request was refused and how to read links
+  - fix(computer): keep no part of a pass in a process log line cut near its
+    limit
+  - fix(hub): bound what parallel Workflow pushes hold
+  - fix(hub): close the gaps in Workflow pushes to Bonsai
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.60.0
+  - @fungi.computer/knapsack@0.6.26
+  - @fungi.computer/computer-contract@0.7.19
+
 ## 0.29.18
 
 ### Patch Changes

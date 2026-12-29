@@ -33,3 +33,18 @@ export function boundExecStream(value: string, stream: "stdout" | "stderr") {
     truncation: [entry],
   };
 }
+
+/** Blanks the bearer passes this command was handed, wherever it printed them. */
+export function passRedaction(
+  env: Readonly<Record<string, string>> | undefined,
+) {
+  const passes = Object.values(env ?? {}).flatMap((value) => {
+    const pass = /^Authorization: Bearer (\S+)$/u.exec(value)?.[1];
+    return pass === undefined ? [] : [pass];
+  });
+  return (text: string) =>
+    passes.reduce(
+      (redacted, pass) => redacted.replaceAll(pass, "[redacted]"),
+      text,
+    );
+}
