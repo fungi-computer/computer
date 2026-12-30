@@ -124,6 +124,14 @@ export class PendingPulls {
     );
   }
 
+  /**
+   * A command's files have not reached the Workspace and no runtime has started
+   * since, so the saved files may be older than what the command wrote.
+   */
+  notCopied(backend: string): boolean {
+    return this.find(backend)?.restarted === 0;
+  }
+
   /** The sentence for the Computer's owner once a copy has finally failed. */
   notice(backend: string): string | null {
     const failed = this.find(backend)?.failed ?? null;

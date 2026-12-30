@@ -20,6 +20,8 @@ const storeBytes = Number(process.env.RESTORE_PROOF_BYTES ?? 32 * 1024 * 1024);
 const fileBytes = 8 * 1024 * 1024;
 const instructions = "Be brief.\n";
 let directory, ComputerDO, LocalWorkspaceBackend, Workspace, guestSide;
+let RuntimeRecovery, PendingPulls, readUnsavedFiles;
+let ComputerRuntimeUsage, unpaidEndReason;
 
 before(async () => {
   await mkdir(resolve(root, ".botanical"), { recursive: true });
@@ -47,7 +49,12 @@ before(async () => {
       contents:
         'export { ComputerDO } from "./dist/index.js";\n' +
         'export { LocalWorkspaceBackend } from "./dist/local-backend.js";\n' +
-        'export { Workspace } from "@fungi.computer/cloudflare-computer";\n',
+        'export { Workspace } from "@fungi.computer/cloudflare-computer";\n' +
+        'export { RuntimeRecovery } from "./dist/runtime-recovery.js";\n' +
+        'export { PendingPulls } from "./dist/pull-pending.js";\n' +
+        'export { readUnsavedFiles } from "./dist/unsaved-files.js";\n' +
+        'export { ComputerRuntimeUsage } from "./dist/fleet/runtime-usage.js";\n' +
+        'export { unpaidEndReason } from "./dist/runtime-recovery.js";\n',
       resolveDir: fileURLToPath(new URL("..", import.meta.url)),
     },
     outfile: output,
@@ -73,9 +80,16 @@ before(async () => {
       },
     ],
   });
-  ({ ComputerDO, LocalWorkspaceBackend, Workspace } = await import(
-    pathToFileURL(output)
-  ));
+  ({
+    ComputerDO,
+    LocalWorkspaceBackend,
+    Workspace,
+    RuntimeRecovery,
+    PendingPulls,
+    readUnsavedFiles,
+    ComputerRuntimeUsage,
+    unpaidEndReason,
+  } = await import(pathToFileURL(output)));
 });
 after(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
@@ -94,7 +108,7 @@ const settle = async (turns = 20) => {
  */
 async function emptyGuest(
   t,
-  { local = false, wired = false, seed, applied, scan } = {},
+  { local = false, wired = false, seed, applied, scan, leftBehind } = {},
 ) {
   const backendId = local ? "local-mac" : "container";
   const {
@@ -108,7 +122,9 @@ async function emptyGuest(
   const emptied = () => {
     guest = new Database(new SQLiteTestStorage());
     initializeSchema(guest, () => 1000);
-    server = createSyncServer(guest);
+    server = createSyncServer(guest, {
+      beforeFetch: async () => leftBehind?.(),
+    });
   };
   emptied();
   seed?.(new SQLiteWorkspaceProvider(guest));
@@ -194,6 +210,12 @@ async function emptyGuest(
     workspace() {
       return workspace ?? super.workspace();
     }
+    readCurrent(path) {
+      return this.readFileAfterAcceptance(
+        { path, requireCurrent: true },
+        () => undefined,
+      );
+    }
     read(path) {
       return this.readFileAfterAcceptance({ path }, () => undefined);
     }
@@ -246,6 +268,15 @@ async function emptyGuest(
           restores.push(restore);
           computer.onRestore(restore);
         },
+        // What the Computer's own `onPulled` records about a hosted runtime.
+        onPulled: ({ unsavedFiles }) => {
+          if (!local)
+            new RuntimeRecovery(storage).leftUnsaved(
+              backendId,
+              "r1",
+              readUnsavedFiles(unsavedFiles),
+            );
+        },
       });
   t.after(async () => {
     releaseAll();
@@ -267,18 +298,26 @@ async function emptyGuest(
   return {
     computer,
     workspace,
+    storage,
     restores,
     lines,
     release,
     releaseAll,
     connect: () => connecting.resolve(),
     freeze: (value = true) => (frozen = value),
+    /** The guest daemon restarts empty inside a live Computer; chunks wait. */
+    loseGuest: () => {
+      emptied();
+      open = false;
+      allowed = 0;
+    },
     /** The stopped Computer wakes: a fresh guest, filled from the Workspace. */
     wake: async () => {
       await workspace.close();
       emptied();
       await workspace.push(backendId);
     },
+    guestFiles: () => new SQLiteWorkspaceProvider(guest),
     guestText: (path) =>
       new TextDecoder().decode(
         new SQLiteWorkspaceProvider(guest).readFileSync(path),
@@ -289,6 +328,142 @@ async function emptyGuest(
 }
 
 const text = async (file) => new Response(file.body).text();
+
+test("publication refuses a hosted page's unsaved bytes without changing ordinary reads", async (t) => {
+  let unsavedFiles;
+  const f = await emptyGuest(t, {
+    leftBehind: () =>
+      unsavedFiles === undefined
+        ? undefined
+        : { unsavedFiles, unplacedFiles: { paths: [], total: 0 } },
+  });
+  f.connect();
+  f.releaseAll();
+  await f.workspace.push("container");
+  unsavedFiles = { paths: ["/workspace/AGENTS.md"], total: 1 };
+  await assert.rejects(
+    async () => {
+      await text(await f.computer.readCurrent("/workspace/AGENTS.md"));
+    },
+    {
+      name: "ComputerFileFreshnessError",
+      reason: "unsaved",
+    },
+  );
+  const ordinary = await f.computer.read("/workspace/AGENTS.md");
+  assert.equal(await text(ordinary), instructions);
+  assert.equal(ordinary.savedCopy, false);
+  assert.equal("freshness" in ordinary, false);
+});
+
+for (const state of ["sleeping", "never started"]) {
+  test(`publication uses saved files while the hosted Computer is ${state}`, async (t) => {
+    const f = await emptyGuest(t);
+    if (state === "sleeping") {
+      f.connect();
+      f.releaseAll();
+      await f.workspace.push("container");
+    }
+    f.computer.containerRunning = async () => false;
+    const saved = await f.computer.readCurrent("/workspace/AGENTS.md");
+    assert.equal(await text(saved), instructions);
+    assert.equal(saved.current, true);
+    const listing = await f.computer.call("list", {
+      path: "/workspace",
+      requireCurrent: true,
+    });
+    assert.equal(listing.current, true);
+    const ordinary = await f.computer.read("/workspace/AGENTS.md");
+    assert.equal(await text(ordinary), instructions);
+    assert.equal(ordinary.savedCopy, false);
+
+    // Starting the hosted machine refills its discarded disk with these bytes.
+    f.connect();
+    f.releaseAll();
+    await f.workspace.push("container");
+    f.computer.containerRunning = async () => true;
+    assert.equal(
+      await text(await f.computer.readCurrent("/workspace/AGENTS.md")),
+      instructions,
+    );
+  });
+}
+
+for (const online of [true, false]) {
+  test(`attached-folder refusal explains waiting before detaching, online: ${online}`, async (t) => {
+    const f = await emptyGuest(t, { local: true });
+    const member = f.computer.attachedBackends()[0];
+    f.computer.attachedBackends = () => [{ ...member, hostLabel: "Ada's Mac" }];
+    f.computer.localConnections.online = () => online;
+    await assert.rejects(
+      f.computer.readCurrent("/workspace/AGENTS.md"),
+      (error) => {
+        assert.equal(error.name, "ComputerFileFreshnessError");
+        // An Agent may repeat this to a visitor: no machine or folder name.
+        assert.equal(
+          error.message,
+          "Publishing can't check files while a folder on a member's machine is attached to this Computer. Only the member who linked that folder can detach it. To publish now, wait until your latest changes show in the Computer's Files, have that member detach the folder, then publish again.",
+        );
+        return true;
+      },
+    );
+  });
+}
+
+test("worker bytes ignore unused ignore rules while visibility listings still check them", async (t) => {
+  let unsavedFiles;
+  const f = await emptyGuest(t, {
+    leftBehind: () =>
+      unsavedFiles === undefined
+        ? undefined
+        : { unsavedFiles, unplacedFiles: { paths: [], total: 0 } },
+  });
+  const worker =
+    "export default { fetch() { return new Response('hello'); } };";
+  await f.workspace.fs.writeFile("/workspace/worker.js", worker);
+  f.connect();
+  f.releaseAll();
+  await f.workspace.push("container");
+  unsavedFiles = { paths: ["/workspace/.gitignore"], total: 1 };
+  const direct = await f.computer.call("list", {
+    path: "/workspace",
+    entry: "worker.js",
+    includeIgnored: true,
+    requireCurrent: true,
+  });
+  assert.equal(direct.current, true);
+  const bytes = await f.computer.readCurrent("/workspace/worker.js");
+  assert.equal(bytes.current, true);
+  assert.equal(await text(bytes), worker);
+  await assert.rejects(
+    f.computer.call("list", {
+      path: "/workspace",
+      requireCurrent: true,
+    }),
+    { name: "ComputerFileFreshnessError", reason: "unsaved" },
+  );
+});
+
+test("publication refuses a failed hosted listing even when a later byte pull succeeds", async (t) => {
+  let fail = false;
+  const f = await emptyGuest(t, {
+    scan: () => {
+      if (fail) throw new Error("guest pull failed");
+    },
+  });
+  f.connect();
+  f.releaseAll();
+  await f.workspace.push("container");
+  fail = true;
+  await assert.rejects(
+    f.computer.call("list", { path: "/workspace", requireCurrent: true }),
+    { name: "ComputerFileFreshnessError", reason: "pull_failed" },
+  );
+  fail = false;
+  const page = await f.computer.readCurrent("/workspace/AGENTS.md");
+  assert.equal(await text(page), instructions);
+  assert.equal(page.current, true);
+});
 
 /** The answer, or a failure once the read has waited as long as the screen does. */
 const soon = (promise) =>
@@ -301,6 +476,32 @@ const soon = (promise) =>
       ).unref(),
     ),
   ]);
+
+for (const operation of ["list", "bytes"]) {
+  test(`publication ${operation} waiting for restore does not queue ordinary reads`, async (t) => {
+    const f = await emptyGuest(t);
+    const restore = f.workspace.push("container");
+    f.connect();
+    await settle();
+    const publication =
+      operation === "list"
+        ? f.computer.call("list", {
+            path: "/workspace",
+            requireCurrent: true,
+          })
+        : f.computer.readCurrent("/workspace/AGENTS.md").then(text);
+    try {
+      await settle();
+      const ordinary = await soon(f.computer.read("/workspace/AGENTS.md"));
+      assert.equal(await text(ordinary), instructions);
+      assert.ok(f.workspace.restoring("container"));
+    } finally {
+      f.releaseAll();
+      await restore;
+      await publication;
+    }
+  });
+}
 
 for (const [when, asked] of [
   ["asked while the Computer connects", "before"],
@@ -736,3 +937,189 @@ for (const local of [false, true]) {
     assert.equal(outcome, "pulled");
   });
 }
+
+for (const lost of ["a failed restore", "a restarted guest"]) {
+  test(`publication after ${lost} never restores inside the file queue`, async (t) => {
+    const f = await emptyGuest(t);
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    f.releaseAll();
+    const filled = f.workspace.push("container");
+    f.connect();
+    await filled;
+    f.loseGuest();
+    let failed;
+    if (lost === "a failed restore") {
+      // What was owed to the empty guest stops moving part of the way.
+      failed = assert.rejects(f.workspace.pull("container"));
+      await settle(200);
+      f.release();
+      f.release();
+      await settle(200);
+    }
+    let answer;
+    const publication = f.computer.readCurrent(agentFile).then(
+      () => (answer = { name: "published" }),
+      (cause) => (answer = cause),
+    );
+    await settle();
+    if (failed !== undefined) {
+      // The restore it waited for stalls; its own pull then begins another.
+      t.mock.timers.tick(120_000);
+      await failed;
+    }
+    await settle(200);
+    let read;
+    const ordinary = f.computer
+      .read(agentFile)
+      .then(async (file) => (read = await text(file)));
+    await settle(200);
+    try {
+      assert.ok(f.workspace.restoring("container"), "the pull restores again");
+      assert.equal(read, instructions, "an ordinary read is not queued");
+      assert.equal(answer?.name, "ComputerFileFreshnessError");
+      assert.match(answer.message, /still putting its saved files back/u);
+    } finally {
+      f.releaseAll();
+      await publication;
+      await ordinary;
+    }
+  });
+}
+
+/** A running Computer, filled and pulled, whose guest reports `unsaved`. */
+async function filled(t, unsaved = () => undefined) {
+  const f = await emptyGuest(t, {
+    leftBehind: () => {
+      const unsavedFiles = unsaved();
+      return unsavedFiles === undefined
+        ? undefined
+        : { unsavedFiles, unplacedFiles: { paths: [], total: 0 } };
+    },
+  });
+  await f.workspace.fs.mkdir("/workspace/site", { recursive: true });
+  await f.workspace.fs.writeFile("/workspace/site/index.html", "old page");
+  f.connect();
+  f.releaseAll();
+  await f.workspace.push("container");
+  return f;
+}
+const page = "/workspace/site/index.html";
+
+test("a publication refused while awake is still refused once the Computer sleeps", async (t) => {
+  const f = await filled(t, () => ({ paths: [page], total: 1 }));
+  await assert.rejects(f.computer.readCurrent(page), { reason: "unsaved" });
+  f.computer.containerRunning = async () => false;
+  for (const publication of [
+    () => f.computer.readCurrent(page),
+    () =>
+      f.computer.call("list", {
+        path: "/workspace/site",
+        requireCurrent: true,
+      }),
+  ])
+    await assert.rejects(publication(), {
+      name: "ComputerFileFreshnessError",
+      reason: "unsaved",
+      message:
+        "The Computer stopped with changes to these files that it had not saved, so its saved copies may be older. Start the Computer and check the files.",
+    });
+  // Files the stop did not lose still publish, and the Computer stays asleep.
+  const other = await f.computer.readCurrent("/workspace/AGENTS.md");
+  assert.equal(await text(other), instructions);
+});
+
+test("a sleeping Computer whose command's files never came back refuses, until it has started again", async (t) => {
+  const f = await filled(t);
+  new PendingPulls(f.storage).save({
+    backend: "container",
+    runtimeId: "r1",
+    attempt: 1,
+    notBefore: 0,
+  });
+  f.computer.containerRunning = async () => false;
+  await assert.rejects(f.computer.readCurrent(page), {
+    name: "ComputerFileFreshnessError",
+    message:
+      "The Computer stopped before the files its last command wrote were copied back, so its saved copies may be older. Start the Computer, check the files, then publish again.",
+  });
+  // The next runtime is filled from the Workspace and its owner is told.
+  new PendingPulls(f.storage).runtimeStarted("container", "r2");
+  assert.equal(await text(await f.computer.readCurrent(page)), "old page");
+});
+
+const vm = { kind: "on-box-vm", hostId: "host-a" };
+const container = { kind: "platform-container" };
+const endedMessage =
+  "The Computer ended before its latest changes were saved, so its saved files may be older than what it wrote. Start the Computer, check the files, then publish again.";
+
+/** A Computer asleep on `backing`, whose runtime `r1` this Computer saw start. */
+async function asleepAfter(t, backing) {
+  const f = await filled(t);
+  f.computer.attachedBackends = () => [backing];
+  f.computer.containerRunning = async () => false;
+  const recovery = new RuntimeRecovery(f.storage);
+  recovery.started({ backing, runtimeId: "r1" });
+  const usage = new ComputerRuntimeUsage(f.storage.sql, 1);
+  return {
+    f,
+    recovery,
+    exited: (reason, code) =>
+      usage.recordExit(backing, {
+        runtimeId: "r1",
+        reason,
+        ...(code && { code }),
+        exitedAt: 1,
+      }),
+  };
+}
+
+const refusesEnded = async (f) => {
+  for (const publication of [
+    () => f.computer.readCurrent(page),
+    () =>
+      f.computer.call("list", {
+        path: "/workspace/site",
+        requireCurrent: true,
+      }),
+  ])
+    await assert.rejects(publication(), {
+      name: "ComputerFileFreshnessError",
+      message: endedMessage,
+    });
+};
+
+test("a Computer killed while a background build wrote files is not counted current", async (t) => {
+  // No pull, list or pending copy ever heard of what the build wrote.
+  const { f, exited } = await asleepAfter(t, vm);
+  exited("killed", "computer_out_of_memory");
+  await refusesEnded(f);
+});
+
+for (const backing of [vm, container])
+  test(`a Computer on ${backing.kind} ended after its save failed is not counted current`, async (t) => {
+    const { f, recovery } = await asleepAfter(t, backing);
+    recovery.recordStop(
+      backing,
+      "r1",
+      "save-failed",
+      backing.kind === "on-box-vm" ? "destroyed" : unpaidEndReason,
+      unpaidEndReason,
+    );
+    await refusesEnded(f);
+  });
+
+for (const outcome of ["saved", "unsaved-by-choice"])
+  test(`a Computer stopped as ${outcome} still publishes while asleep`, async (t) => {
+    const { f, recovery, exited } = await asleepAfter(t, vm);
+    if (outcome === "saved") recovery.saved(vm, "r1");
+    recovery.recordStop(vm, "r1", outcome, "destroyed");
+    exited("destroyed");
+    assert.equal(await text(await f.computer.readCurrent(page)), "old page");
+  });
+
+test("the publication lookup stays off the ordinary list input", async (t) => {
+  const f = await filled(t);
+  await assert.rejects(
+    f.computer.call("list", { path: "/workspace", entry: "site" }),
+  );
+});

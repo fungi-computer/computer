@@ -427,7 +427,8 @@ export class RuntimeRecovery {
     const ended = exit?.runtimeId ?? last.runtime_id;
     if (ended !== last.runtime_id) return undefined;
     // Without a runtime of its own, an exit can also be a failed start's.
-    const reason = exit?.reason ?? untoldEnd(backing);
+    // Fungi knows why it ended one itself, even where the host does not tell.
+    const reason = exit?.reason ?? toldEnd(last) ?? untoldEnd(backing);
     if (reason === undefined) return undefined;
     if (
       exit?.runtimeId == null ? last.safe_stop === 1 : endedSafely(last, reason)

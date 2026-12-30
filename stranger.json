@@ -123,6 +123,8 @@
     "package/dist/preview.js",
     "package/dist/process-inventory.d.ts",
     "package/dist/process-inventory.js",
+    "package/dist/publication-freshness.d.ts",
+    "package/dist/publication-freshness.js",
     "package/dist/pull-pending.d.ts",
     "package/dist/pull-pending.js",
     "package/dist/runtime-recovery.d.ts",

@@ -65,6 +65,36 @@ function endedUnsavedReason(lastSavedAt: number | null): string {
     : `${ended} Changes since the last save, on ${new Date(lastSavedAt).toUTCString()}, were lost.`;
 }
 
+/** What the owner reads when this Computer ended without its Hub's saved stop. */
+function hostEndReason(
+  storage: WatchdogSqliteOwner,
+  backing: HostedBacking,
+  exit:
+    | (Pick<OnBoxVmExitEvent, "code" | "reason"> &
+        Readonly<{ runtimeId: string | null }>)
+    | null,
+): string | undefined {
+  if (exit?.code === "scratch_pool_full") return poolFullReason;
+  if (exit?.code === "host_out_of_memory") return outOfMemoryReason;
+  if (exit?.code === "computer_out_of_memory") return ownMemoryReason;
+  const recovery = new RuntimeRecovery(storage);
+  if (exit?.code === "host_update_unsaved")
+    return endedUnsavedReason(recovery.lastSavedAt(backing));
+  return recovery.endedUnsaved(backing, exit);
+}
+
+/**
+ * Whether the runtime that is gone ended without saving, by the same records
+ * the Computer page tells its owner from.
+ */
+export function endedWithoutSave(
+  storage: WatchdogSqliteOwner,
+  backing: HostedBacking,
+): boolean {
+  const exit = new ComputerRuntimeUsage(storage.sql, 0).exit(backing);
+  return hostEndReason(storage, backing, exit) !== undefined;
+}
+
 /** Why Fungi ended a Computer whose files it had saved. */
 export const plannedStopCauseSchema = z.enum([
   "made-room",
@@ -593,7 +623,8 @@ export class FleetLifecycle {
                 : ("running" as const),
           };
         stoppedReason =
-          this.hostEndReason(
+          hostEndReason(
+            this.ports.storage,
             backing,
             runtime.exit && { ...runtime.exit, runtimeId: runtime.runtimeId },
           ) ?? stoppedReason;
@@ -1295,7 +1326,11 @@ export class FleetLifecycle {
       return { state: "running" as const };
     for (const backing of this.ports.backend.attachedBackends()) {
       if (backing.kind === "local") continue;
-      const ended = this.hostEndReason(backing, this.usage.exit(backing));
+      const ended = hostEndReason(
+        this.ports.storage,
+        backing,
+        this.usage.exit(backing),
+      );
       if (ended !== undefined) return this.endedState(ended);
     }
     const lost = this.lostFiles();
@@ -1340,23 +1375,6 @@ export class FleetLifecycle {
       };
     }
     return null;
-  }
-
-  /** What the owner reads when this Computer ended without its Hub's saved stop. */
-  private hostEndReason(
-    backing: HostedBacking,
-    exit:
-      | (Pick<OnBoxVmExitEvent, "code" | "reason"> &
-          Readonly<{ runtimeId: string | null }>)
-      | null,
-  ): string | undefined {
-    if (exit?.code === "scratch_pool_full") return poolFullReason;
-    if (exit?.code === "host_out_of_memory") return outOfMemoryReason;
-    if (exit?.code === "computer_out_of_memory") return ownMemoryReason;
-    const recovery = new RuntimeRecovery(this.ports.storage);
-    if (exit?.code === "host_update_unsaved")
-      return endedUnsavedReason(recovery.lastSavedAt(backing));
-    return recovery.endedUnsaved(backing, exit);
   }
 
   /** When a runtime ended on its own, or null while it still runs. */

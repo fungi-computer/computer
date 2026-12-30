@@ -174,14 +174,20 @@ export async function proveCrashRecovery() {
     }
 
     if (workers.runtime === "wrangler") {
-      // A guest daemon that really runs out of memory saves what it can, fails
-      // the save, and stops only for an owner who gives up exactly the rest.
-      const big = "/workspace/too-big-for-memory.bin";
+      // A guest daemon whose own store refuses a file, as on a full disk, saves
+      // what it can, fails the save, and stops only for an owner who gives up
+      // exactly the rest.
+      const big = "/workspace/too-big-for-the-store.bin";
       // Moved into place whole: a save that catches it half written would keep
       // that part as the file's last saved version.
-      const writeBig = `head -c 700M /dev/zero > /tmp/big && mv /tmp/big ${big}`;
+      const writeFile = (source, size) =>
+        `head -c ${size} ${source} > /tmp/big && mv /tmp/big ${big}`;
+      // Random bytes: the store keeps equal pieces once, and would take zeros.
+      // Programs inherit the daemon's limit, so the write lifts its own first.
+      const writeBig = `ulimit -S -f unlimited && ${writeFile("/dev/urandom", "64M")}`;
       const { runtimeId } = await state();
-      await control("limit-memory", { headroomMiB: 160 });
+      // Set before the write, so that no save in between can store the file.
+      await control("limit-file-size", { maxMiB: 32 });
       await control("raw", {
         command: `printf small > /workspace/small.txt; ${writeBig}`,
       });
@@ -213,13 +219,14 @@ export async function proveCrashRecovery() {
       );
       assert.match((await state()).reason, /could not be saved/u);
 
-      // With memory again the same Computer saves all of the file, and an answer
+      // With room again the same Computer saves all of the file, and an answer
       // that was given to lose it loses nothing.
-      await control("limit-memory", { headroomMiB: 160 });
+      await bash("true");
+      await control("limit-file-size", { maxMiB: 32 });
       await control("raw", { command: writeBig });
       const again = await post("/host-container-stop");
       assert.equal(again.error, "unsaved_files", JSON.stringify(again));
-      await control("limit-memory", { headroomMiB: null });
+      await control("limit-file-size", { maxMiB: null });
       assert.deepEqual(
         await post("/host-container-stop", {
           runtimeId: again.runtimeId,
@@ -227,6 +234,16 @@ export async function proveCrashRecovery() {
         }),
         { state: "sleeping" },
       );
+      assert.equal(await bash(`stat -c %s ${big}; rm ${big}`), "67108864\n");
+      assert.equal((await state()).reason, undefined);
+
+      // A file far larger than the memory the daemon may still take is saved
+      // whole: the daemon reads it in pieces.
+      await control("raw", { command: writeFile("/dev/zero", "700M") });
+      await control("limit-memory", { headroomMiB: 160 });
+      assert.deepEqual(await post("/host-container-stop"), {
+        state: "sleeping",
+      });
       assert.equal(await bash(`stat -c %s ${big}; rm ${big}`), "734003200\n");
       assert.equal((await state()).reason, undefined);
     }

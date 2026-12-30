@@ -11,6 +11,10 @@ import {
   waitForProofWorker,
 } from "./proof-worker.mjs";
 
+// These Workers are stand-ins and own no container. The helper still asks Docker
+// for leftovers when this process ends; "true" answers that there are none.
+process.env.DOCKER_BIN = "true";
+
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 test("reconstruction cannot proceed while the previous Worker is still alive", async (t) => {

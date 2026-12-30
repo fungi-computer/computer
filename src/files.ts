@@ -23,6 +23,7 @@ import {
   type ComputerFileGlobInput,
   type ComputerFileGrepInput,
   type ComputerFileListInput,
+  type ComputerPublicationListInput,
   type ComputerFileReplacement,
   type ComputerFileReplacementResult,
 } from "@fungi.computer/computer-contract";
@@ -362,8 +363,42 @@ function searchWorkspaceDirectory(
 /** Shared REST listing: offsets count visible entries, never ignored candidates. */
 export async function listWorkspaceFiles(
   workspace: WorkspaceFiles,
-  input: ComputerFileListInput,
+  input: ComputerPublicationListInput,
 ) {
+  if (input.entry !== undefined) {
+    if (input.offset !== 0)
+      throw new Error("An exact entry lookup has no offset");
+    const path = agentWorkspacePath(input.path);
+    const target = posix.join(path, input.entry);
+    const rules = input.includeIgnored
+      ? new SearchVisibility(() => Promise.resolve(undefined))
+      : workspaceSearchVisibility(workspace);
+    let stat;
+    try {
+      stat = await workspace.fs.lstat(target);
+    } catch (error) {
+      if (!missingSchema.safeParse(error).success) throw error;
+      return { path: input.path, entries: [], nextOffset: null };
+    }
+    const visible = await rules.visible(
+      searchRelativePath(target),
+      stat.isDirectory,
+    );
+    return {
+      path: input.path,
+      entries: visible
+        ? [
+            {
+              name: input.entry,
+              size: stat.size,
+              modifiedAt: stat.mtime,
+              type: entryType(stat),
+            },
+          ]
+        : [],
+      nextOffset: null,
+    };
+  }
   const output = await searchWorkspaceDirectory(workspace, input);
   // The existing list wire has no scan-reason field. Do not disguise an
   // exhausted scan as an empty finished page or a fabricated next offset.

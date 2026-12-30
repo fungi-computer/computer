@@ -1,5 +1,10 @@
 import { saveTwice, stopRecordedVm } from "./saved-vm-stop.js";
+import {
+  computerNotePrefix,
+  computerUnsavedCountSentence,
+} from "@fungi.computer/agar/computer-contracts";
 import { RuntimeRecovery } from "./runtime-recovery.js";
+import { PendingPulls } from "./pull-pending.js";
 import {
   ComputerFilesNotStoredError,
   ComputerLosesFilesError,
@@ -12,6 +17,7 @@ import {
 } from "./workspace-save-deadline.js";
 import { rememberRuntimeId, TerminalSync } from "./terminal-sync.js";
 import {
+  endedWithoutSave,
   FleetGrantRefused,
   trackComputerResponse,
   reconnectForSave,
@@ -74,6 +80,14 @@ import {
   type IWorkspaceContainerAPI,
 } from "@fungi.computer/cloudflare-computer/backends/container";
 import { DurableObject } from "cloudflare:workers";
+import { posix } from "node:path";
+import {
+  filePullReport,
+  fileReadUncertainty,
+  listingUncertainty,
+  needsLocalFolder,
+  type FilePull,
+} from "./publication-freshness.js";
 import type { FilesPort } from "@fungi.computer/knapsack";
 import type { ShrinkImage } from "@fungi.computer/knapsack/files-read";
 import * as Effect from "effect/Effect";
@@ -84,6 +98,7 @@ import { computerTransportBackend } from "./transport-backend.js";
 import { PullPendingTracker } from "./pull-pending.js";
 import { DurableWakes } from "@fungi.computer/watchdog/cloudflare";
 import {
+  gitChangesCommand,
   ComputerFileConflict,
   ComputerFileRangeError,
   ComputerFileTooLargeError,
@@ -115,6 +130,7 @@ import {
   type ComputerExecRequest,
   type ComputerOperationResult,
   listInputSchema,
+  ComputerFileFreshnessError,
   listOutputSchema,
   maximumEditableTextBytes,
   maximumFileBytes,
@@ -129,12 +145,13 @@ import {
   removeInputSchema,
   removeOutputSchema,
   readInputSchema,
-  readBytesInputSchema,
+  publicationListInputSchema,
+  publicationReadBytesInputSchema,
   readOutputSchema,
   replaceInputSchema,
   type ComputerExecInput,
   type ComputerFileReadInput,
-  type ComputerFileByteReadInput,
+  type ComputerPublicationByteReadInput,
   type ComputerFileWriteBytesInput,
   type ComputerFileReplacement,
   type ComputerFileReplacementResult,
@@ -530,6 +547,8 @@ async function exec(
   }>,
   resultOptions?: WorkspaceRuntimeResultOptions,
   environment?: Readonly<Record<string, string>>,
+  /** What the Computer has to say about this command, read after its sync. */
+  notice?: () => Promise<string | null>,
 ) {
   // The host request has already been decoded under its admitted budget.
   const { command, cwd, timeoutMs } = input;
@@ -554,12 +573,11 @@ async function exec(
       : null;
   // A command's stored output must not keep the pass it was handed.
   const unprinted = passRedaction(execution?.carriage.env);
+  const note = await notice?.();
   const stdout = boundExecStream(unprinted(result.stdout), "stdout");
   const stderr = boundExecStream(
     unprinted(
-      synchronizationFailure === null
-        ? result.stderr
-        : `${synchronizationFailure}${result.stderr.length === 0 ? "" : `\n${result.stderr}`}`,
+      [synchronizationFailure, note, result.stderr].filter(Boolean).join("\n"),
     ),
     "stderr",
   );
@@ -968,7 +986,7 @@ class ContainerComputer extends ContainerComputerBase {
       return await withWorkspaceSaveDeadline(
         progressedAt,
         async (signal, deadlineAt) => {
-          const current = await this.#runningRuntime(backing);
+          const current = await this.runningRuntime(backing);
           signal.throwIfAborted();
           if (!current.running) {
             if (runtimeId !== undefined)
@@ -1033,7 +1051,7 @@ class ContainerComputer extends ContainerComputerBase {
     }
   }
 
-  async #runningRuntime(
+  protected async runningRuntime(
     backing: HostedBacking,
   ): Promise<{ running: boolean; runtimeId: string | null }> {
     if (backing.kind === "on-box-vm")
@@ -1066,7 +1084,7 @@ class ContainerComputer extends ContainerComputerBase {
         const saves = this.#runtimeSaves.get(attachedBackendId(backing));
         if (saves === undefined || saves.size === 0) return undefined;
         return reconnectForSave(
-          { state: () => this.#runningRuntime(backing) },
+          { state: () => this.runningRuntime(backing) },
           saves,
           action,
         );
@@ -1075,7 +1093,7 @@ class ContainerComputer extends ContainerComputerBase {
         hostedComputerContainersPaused(this.bindings.HOSTED_COMPUTERS)
           ? reconnectWhilePaused(
               action,
-              () => this.#runningRuntime(backing),
+              () => this.runningRuntime(backing),
               this.holdsPausedStarts(backing) ? boot : undefined,
             )
           : undefined,
@@ -1167,7 +1185,7 @@ class ContainerComputer extends ContainerComputerBase {
     const key = restoreStalledKey + restore.backend;
     if (restore.phase === "stalled")
       this.state.waitUntil(
-        this.#runningRuntime(backing)
+        this.runningRuntime(backing)
           .then(async ({ runtimeId }) => {
             if (runtimeId !== null)
               await this.state.storage.put(key, runtimeId);
@@ -1190,24 +1208,25 @@ class ContainerComputer extends ContainerComputerBase {
   protected async pullUnlessRestoring(
     workspace: Workspace,
     id: string,
-  ): Promise<void> {
+  ): Promise<Readonly<{ report: unknown }> | null> {
     const sync = workspace.pull(id);
     const waited = new AbortController();
-    let restoring: boolean;
+    let pulled: Readonly<{ report: unknown }> | null;
     try {
-      restoring = await Promise.race([
-        sync.then(() => false),
-        workspace.whenRestoring(id, waited.signal).then(() => true),
+      pulled = await Promise.race([
+        sync.then((report) => ({ report })),
+        workspace.whenRestoring(id, waited.signal).then(() => null),
       ]);
     } finally {
       waited.abort();
     }
-    if (restoring)
+    if (pulled === null)
       this.state.waitUntil(
         sync.catch((cause: unknown) => {
           reportCatchFailure("workspace.pull", cause, this.logIds());
         }),
       );
+    return pulled;
   }
 
   /**
@@ -1434,6 +1453,8 @@ export type ComputerRestartOptions = Readonly<{
 /** One upstream Cloudflare Workspace that advertises and runs its capabilities. */
 export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   #initializing: Promise<ComputerInitializationResult> | undefined;
+  /** The list each backend's last command note was about; a restart may repeat it. */
+  readonly #unsavedNotesTold = new Map<string, string>();
 
   /** Deliver immutable create input and retain its setup outcome across retries. */
   initializeCreation(
@@ -2440,6 +2461,85 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   }
 
   /**
+   * What says the hosted runtime holds nothing newer than the saved files.
+   * Publication holds the file queue here, so it never waits out a restore.
+   */
+  async #hostedProof(
+    workspace: Workspace,
+    hosted: Readonly<{ id: string; backing: HostedBacking }>,
+  ): Promise<FilePull> {
+    try {
+      if (!(await this.containerRunning(hosted.backing)))
+        return this.#leftByStop(hosted);
+      const pulled = await this.pullUnlessRestoring(workspace, hosted.id);
+      if (pulled !== null) return filePullReport(pulled.report);
+    } catch (cause) {
+      if (cause instanceof ComputerFileFreshnessError) throw cause;
+      return {
+        failure: cause instanceof Error ? cause : new Error(String(cause)),
+      };
+    }
+    throw new ComputerFileFreshnessError("pull_failed", {
+      message:
+        "The Computer is still putting its saved files back on its disk, so its newest files cannot be checked yet. Try again when that has finished.",
+    });
+  }
+
+  /** A stopped runtime cannot be asked; what it left behind is on record. */
+  #leftByStop({
+    id,
+    backing,
+  }: Readonly<{ id: string; backing: HostedBacking }>): FilePull {
+    if (new PendingPulls(this.state.storage).notCopied(id))
+      throw new ComputerFileFreshnessError("pull_failed", {
+        message:
+          "The Computer stopped before the files its last command wrote were copied back, so its saved copies may be older. Start the Computer, check the files, then publish again.",
+      });
+    // It may have written files that no pull or list ever heard of.
+    if (endedWithoutSave(this.state.storage, backing))
+      throw new ComputerFileFreshnessError("pull_failed", {
+        message:
+          "The Computer ended before its latest changes were saved, so its saved files may be older than what it wrote. Start the Computer, check the files, then publish again.",
+      });
+    const left = new RuntimeRecovery(this.state.storage).unsavedFiles(id);
+    return {
+      stopped: true,
+      ...(left !== null && {
+        unsavedFiles: {
+          paths: [...left.files.paths],
+          total: left.files.total,
+        },
+      }),
+    };
+  }
+
+  /** Publication alone needs the actual reports; ordinary sync/read/write paths stay unchanged. */
+  async #pullForPublication(
+    workspace: Workspace,
+    path: string,
+    input: Readonly<{
+      entry?: string | undefined;
+      includeIgnored?: boolean | undefined;
+    }>,
+  ): Promise<FilePull> {
+    const hosted = this.hostedRoute();
+    const report =
+      hosted === undefined ? {} : await this.#hostedProof(workspace, hosted);
+    if (await needsLocalFolder(workspace, path, input)) {
+      const member = this.attachedBackends().find(
+        (backend) => backend.kind === "local",
+      );
+      if (member !== undefined)
+        throw new ComputerFileFreshnessError("pull_failed", {
+          // No machine or folder name: an Agent may repeat this to a visitor.
+          message:
+            "Publishing can't check files while a folder on a member's machine is attached to this Computer. Only the member who linked that folder can detach it. To publish now, wait until your latest changes show in the Computer's Files, have that member detach the folder, then publish again.",
+        });
+    }
+    return report;
+  }
+
+  /**
    * Pull every attached guest into the Workspace, so what a machine or a
    * running runtime holds is seen before a write that must not replace it.
    * A runtime that is not running holds nothing newer and is skipped. Every
@@ -2600,7 +2700,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
 
   /** Resource hosts may accept authority after the file queue and Workspace are ready. */
   protected async readFileAfterAcceptance(
-    input: ComputerFileByteReadInput,
+    input: ComputerPublicationByteReadInput,
     accept: () => void,
     maximumBytes = maximumFileBytes,
   ) {
@@ -2608,12 +2708,28 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       path,
       byteOffset = 0,
       byteLength,
-    } = readBytesInputSchema.parse(input);
+      requireCurrent,
+    } = publicationReadBytesInputSchema.parse(input);
     await this.prepareFiles();
+    if (requireCurrent === true) await this.beforeFileQueue();
     return await this.#withBinaryFile(async () => {
       const workspace = await this.readyWorkspace();
       accept();
-      const unknown = await this.#pullForRead();
+      let unknown: Error | null = null;
+      if (requireCurrent === true) {
+        const scope = {
+          entry: posix.basename(path),
+          includeIgnored: true,
+        };
+        const parent = posix.dirname(agentWorkspacePath(path));
+        const pulled = await this.#pullForPublication(workspace, parent, scope);
+        const uncertain = await fileReadUncertainty(
+          workspace,
+          pulled,
+          agentWorkspacePath(path),
+        );
+        if (uncertain !== null) throw uncertain;
+      } else unknown = await this.#pullForRead();
       const stat = await workspace.fs.stat(path).catch((cause: unknown) => {
         throw unknown ?? cause;
       });
@@ -2659,6 +2775,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         length,
         /** The runtime could not be asked, so it may hold newer bytes. */
         savedCopy: unknown !== null,
+        ...(requireCurrent === true && { current: true as const }),
         body: new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(bytes);
@@ -2848,9 +2965,35 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       case "read":
         await this.#syncRunningHosted("read");
         return await read(workspace, input);
-      case "list":
+      case "list": {
+        const parsed = publicationListInputSchema.parse(input);
+        if (parsed.requireCurrent === true) {
+          await this.beforeFileQueue();
+          return await this.#withBinaryFile(async () => {
+            accept();
+            const path = agentWorkspacePath(parsed.path);
+            const pulled = await this.#pullForPublication(
+              workspace,
+              path,
+              parsed,
+            );
+            const uncertain = await listingUncertainty(
+              workspace,
+              pulled,
+              path,
+              parsed,
+            );
+            if (uncertain !== null) throw uncertain;
+            const result = listOutputSchema.parse(
+              await listWorkspaceFiles(workspace, parsed),
+            );
+            accept();
+            return computerValueSchema.parse({ ...result, current: true });
+          });
+        }
         await this.#syncRunningHosted("read");
-        return await list(workspace, input);
+        return computerValueSchema.parse(await list(workspace, input));
+      }
       case "mkdir": {
         const result = await mkdir(workspace, input);
         await this.#syncRunningHosted("push");
@@ -2987,6 +3130,11 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
           execution,
           resultOptions,
           this.creationEnvironment().plain(),
+          // Nobody reads stderr from a build, a setup or the Git changes view,
+          // so they must not use up the note.
+          kind === "hosted" || command.command === gitChangesCommand
+            ? undefined
+            : () => this.#unsavedFilesNotice(route?.id),
         );
         completed = true;
         operations.settle(requestId, output);
@@ -3027,6 +3175,37 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     return route === undefined
       ? await run()
       : await this.runOnBackend(route, run);
+  }
+
+  /**
+   * Tells whoever ran a command, an Agent above all, that files on the running
+   * Computer can't be saved, once for each change of the list. A count, never
+   * names. The command has already finished, so a failure here adds no note.
+   */
+  async #unsavedFilesNotice(
+    backend: string | undefined,
+  ): Promise<string | null> {
+    try {
+      const route = this.hostedRoute(backend);
+      if (route === undefined) return null;
+      const left = new RuntimeRecovery(this.state.storage).unsavedFiles(
+        route.id,
+      );
+      if (left === null) {
+        this.#unsavedNotesTold.delete(route.id);
+        return null;
+      }
+      // The list outlives its runtime; after that the files are not at risk.
+      const now = await this.runningRuntime(route.backing);
+      if (!now.running || now.runtimeId !== left.runtimeId) return null;
+      const about = JSON.stringify([left.runtimeId, left.files]);
+      if (this.#unsavedNotesTold.get(route.id) === about) return null;
+      this.#unsavedNotesTold.set(route.id, about);
+      return `${computerNotePrefix}, not an error from this command: ${computerUnsavedCountSentence(left.files)}. The Computers page shows which files.`;
+    } catch (cause) {
+      reportCatchFailure("command.unsaved_files_note", cause, this.logIds());
+      return null;
+    }
   }
 
   /**

@@ -1,4 +1,5 @@
 import {
+  guestDaemonFileSizeSource,
   guestDaemonMemorySource,
   guestDaemonSignalSource,
 } from "./guest-daemon-signal.js";
@@ -1222,6 +1223,10 @@ export class ComputerDO extends NativeComputerDO {
             withoutSaving: z.boolean().optional(),
           }),
           z.object({
+            action: z.literal("limit-file-size"),
+            maxMiB: z.number().int().positive().nullable(),
+          }),
+          z.object({
             action: z.literal("limit-memory"),
             headroomMiB: z.number().int().positive().nullable(),
           }),
@@ -1295,14 +1300,19 @@ export class ComputerDO extends NativeComputerDO {
         await this.workspace().push(route.id);
         return Response.json({ ok: true });
       }
-      if (input.action === "limit-memory") {
+      if (
+        input.action === "limit-memory" ||
+        input.action === "limit-file-size"
+      ) {
         const limit = await this.state.container?.exec([
           "node",
           "-e",
-          guestDaemonMemorySource(input.headroomMiB),
+          input.action === "limit-memory"
+            ? guestDaemonMemorySource(input.headroomMiB)
+            : guestDaemonFileSizeSource(input.maxMiB),
         ]);
         if (limit === undefined || (await limit.output()).exitCode !== 0)
-          throw new Error("Could not limit the proof guest daemon's memory");
+          throw new Error("Could not limit the proof guest daemon");
         return Response.json({ ok: true });
       }
       if (input.action === "kill") {

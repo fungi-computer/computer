@@ -17,3 +17,11 @@ export function guestDaemonMemorySource(headroomMiB: number | null): string {
     `const {uid,gid}=fs.statSync("/proc/"+pid); require("node:child_process").execFileSync("prlimit",["--pid",String(pid),"--as="+(${limit})+":"],{uid,gid});`,
   );
 }
+
+/** Let no file of the daemon grow past this, its store among them; null lifts it. */
+export function guestDaemonFileSizeSource(maxMiB: number | null): string {
+  const limit = maxMiB === null ? "unlimited" : String(maxMiB * 1_048_576);
+  return guestDaemonSource(
+    `const {uid,gid}=fs.statSync("/proc/"+pid); require("node:child_process").execFileSync("prlimit",["--pid",String(pid),"--fsize=${limit}:"],{uid,gid});`,
+  );
+}

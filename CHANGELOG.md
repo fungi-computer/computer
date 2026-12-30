@@ -1,5 +1,27 @@
 # @fungi.computer/computer
 
+## 0.30.3
+
+### Patch Changes
+
+- Changes since 0.30.2:
+
+  - fix(computer): keep the unsaved-file note for a command someone reads
+  - fix(sites): refuse to publish after a Computer ended without saving
+  - fix(shed): say only what is true about a file that cannot be saved
+  - fix(shed): say when a file cannot be saved, before it is lost
+  - fix(sites): keep publication's proof out of the public Computer contract
+  - fix(sites): repair reviewed faults in current-file publication checks
+  - fix(sites): require current source files before publication
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.61.1
+  - @fungi.computer/computer-contract@0.7.22
+  - @fungi.computer/cordyceps@0.5.8
+  - @fungi.computer/knapsack@0.6.29
+
 ## 0.30.2
 
 ### Patch Changes
