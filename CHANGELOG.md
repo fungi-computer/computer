@@ -1,5 +1,28 @@
 # @fungi.computer/computer
 
+## 0.30.4
+
+### Patch Changes
+
+- Changes since 0.30.3:
+
+  - fix(prints): close refused reads, never reuse an ended pull, and offer Retry
+    on a saved picture
+  - fix(sites): say what happened when files go or time runs out mid-publish
+  - fix(sites): refuse a publication whose files moved or may be unsaved
+  - fix(prints): keep saved copies out of saveable reads and limit only the
+    Computer's answer
+  - fix(prints): end reads in time and leave ordinary reads as they were
+  - fix(prints): let only showing reads take an early saved copy
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.61.2
+  - @fungi.computer/computer-contract@0.7.23
+  - @fungi.computer/seam@0.3.0
+  - @fungi.computer/knapsack@0.6.30
+
 ## 0.30.3
 
 ### Patch Changes

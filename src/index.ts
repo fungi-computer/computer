@@ -1,5 +1,11 @@
 import { saveTwice, stopRecordedVm } from "./saved-vm-stop.js";
 import {
+  DisplayFileReadPulls,
+  NoSavedVersionError,
+  readSavedFile,
+} from "./plain-file-read.js";
+import { NoAnswerError } from "@fungi.computer/cairn/deadline";
+import {
   computerNotePrefix,
   computerUnsavedCountSentence,
 } from "@fungi.computer/agar/computer-contracts";
@@ -100,8 +106,6 @@ import { DurableWakes } from "@fungi.computer/watchdog/cloudflare";
 import {
   gitChangesCommand,
   ComputerFileConflict,
-  ComputerFileRangeError,
-  ComputerFileTooLargeError,
   capabilityNameSchema,
   computerValueSchema,
   computerCapabilities,
@@ -145,6 +149,10 @@ import {
   removeInputSchema,
   removeOutputSchema,
   readInputSchema,
+  readBytesInputSchema,
+  ComputerFileRangeError,
+  ComputerFileTooLargeError,
+  type ComputerFileByteReadInput,
   publicationListInputSchema,
   publicationReadBytesInputSchema,
   readOutputSchema,
@@ -688,6 +696,7 @@ const vmUpgradePath = /^\/__vm\/([a-z0-9][a-z0-9-]{0,62})(\/ws)$/;
  * leaving changes status, not the set, and rebuilds nothing.
  */
 class ContainerComputer extends ContainerComputerBase {
+  protected readonly displayFileReads = new DisplayFileReadPulls();
   readonly #runtimeIds = new Map<string, string>();
   readonly #runtimeSaves = new Map<string, Set<RuntimeSaveLease>>();
 
@@ -1134,10 +1143,14 @@ class ContainerComputer extends ContainerComputerBase {
   }
 
   /** Whether a hosted backend's runtime is running now. */
-  protected async containerRunning(backing: HostedBacking): Promise<boolean> {
+  protected async containerRunning(
+    backing: HostedBacking,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    signal?.throwIfAborted();
     if (backing.kind === "platform-container")
       return this.state.container?.running === true;
-    return await this.onBoxVmHost(backing.hostId).running();
+    return await this.onBoxVmHost(backing.hostId).running(signal);
   }
 
   #containerBackend(backing: HostedBacking): SystemTrustContainerBackend {
@@ -1317,6 +1330,7 @@ class ContainerComputer extends ContainerComputerBase {
         onPulled: ({ backend, runtimeId, unsavedFiles, unplacedFiles }) => {
           // A member's own machine keeps its files whatever happens here.
           if (!hostedBackend(attached, backend)) return;
+          this.displayFileReads.answered(backend);
           const owner = runtimeId ?? this.#runtimeIds.get(backend);
           if (owner === undefined) return;
           const recovery = new RuntimeRecovery(this.state.storage);
@@ -1528,12 +1542,19 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
 
   /** Fungi stopped this backend with its files saved; its running commands ended with it. */
   protected endedByPlannedStop(backendId: string): void {
+    this.plainReadBackendStopped(backendId);
     this.#processes.endedByRestart(backendId);
   }
 
   /** The fleet slept this backend after it sat idle; its running commands ended with it. */
   protected endedByIdleSleep(backendId: string): void {
+    this.plainReadBackendStopped(backendId);
     this.#processes.endedByIdleSleep(backendId);
+  }
+
+  /** A verified stop releases freshness waits, without inventing a process exit cause. */
+  protected plainReadBackendStopped(backendId: string): void {
+    this.displayFileReads.stopped(backendId);
   }
 
   /** Read the durable identity even before this object has connected to the guest. */
@@ -1623,13 +1644,17 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         recovery.lastSavedAt(route.backing),
       );
     };
+    // What the container host's stop did with the files, once it asked.
+    let containerStop: "saved" | "unsaved-by-choice" | undefined;
     // The container host saves behind a write barrier the guest holds.
     const saveWorkspace = async (savingRuntimeId: string) => {
-      if (withoutSaving)
+      if (withoutSaving) {
+        containerStop = "unsaved-by-choice";
         return {
           assertHeld: assertAuthority,
           [Symbol.dispose]: () => undefined,
         };
+      }
       let checkpoint: WorkspaceWriteBarrier;
       try {
         checkpoint = await this.saveTerminalWorkspace(
@@ -1642,6 +1667,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       }
       try {
         assertAuthority();
+        containerStop = "saved";
         return {
           assertHeld() {
             assertAuthority();
@@ -1693,6 +1719,16 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       // The container host owns its save gate, so no caller can bypass it.
       assertAuthority();
       if (!(await host.value.discardForRestart(runtimeId))) return false;
+      // An exited runtime keeps its identity and was asked for nothing. Read
+      // afterwards: it may have become healthy, or ended, since the look above.
+      if ((await host.value.status()).runtimeId !== runtimeId)
+        recovery.recordStop(
+          route.backing,
+          runtimeId,
+          // Only a runtime that was never healthy is destroyed without a save.
+          containerStop ?? "never-healthy",
+          "owner restart",
+        );
     } else {
       // The guest kernel cannot pause writes, so a VM saves like any other
       // planned stop: twice, then a stop fenced to this runtime.
@@ -2460,6 +2496,43 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     return null;
   }
 
+  /** Display impatience is not permission to shorten an ordinary read. */
+  async #pullForDisplay(signal?: AbortSignal): Promise<Error | null> {
+    const hosted = this.hostedRoute();
+    if (hosted === undefined) return null;
+    return this.displayFileReads.read(
+      hosted.id,
+      (statusSignal, workSignal) => {
+        const work = this.#observeDisplayPull(hosted, statusSignal, workSignal);
+        this.state.waitUntil(
+          work.catch((cause: unknown) => {
+            reportCatchFailure("workspace.pull", cause, this.logIds());
+          }),
+        );
+        return work;
+      },
+      signal,
+    );
+  }
+
+  /** Status belongs to the short wait; a started pull owns its progress bound. */
+  async #observeDisplayPull(
+    hosted: Readonly<{ id: string; backing: HostedBacking }>,
+    statusSignal: AbortSignal,
+    workSignal: AbortSignal,
+  ): Promise<void> {
+    if (!(await this.containerRunning(hosted.backing, statusSignal))) return;
+    statusSignal.throwIfAborted();
+    const workspace = await this.readyWorkspace();
+    await withWorkspaceSaveDeadline(
+      () => workspace.syncProgressedAt(hosted.id),
+      (deadline) =>
+        workspace.pull(hosted.id, {
+          signal: AbortSignal.any([workSignal, deadline]),
+        }),
+    );
+  }
+
   /**
    * What says the hosted runtime holds nothing newer than the saved files.
    * Publication holds the file queue here, so it never waits out a restore.
@@ -2475,6 +2548,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       if (pulled !== null) return filePullReport(pulled.report);
     } catch (cause) {
       if (cause instanceof ComputerFileFreshnessError) throw cause;
+      reportCatchFailure("publication.pull", cause, this.logIds());
       return {
         failure: cause instanceof Error ? cause : new Error(String(cause)),
       };
@@ -2645,7 +2719,9 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
   async readFile(
     input: ComputerFileReadInput,
   ): Promise<ReadableStream<Uint8Array>> {
-    return (await this.readFileAfterAcceptance(input, () => undefined)).body;
+    // The stream carries no saved-copy mark, so this read cannot be a showing one.
+    const read = readBytesInputSchema.parse(input);
+    return (await this.readFileAfterAcceptance(read, () => undefined)).body;
   }
 
   /** Resource hosts inspect file metadata under the same queue, Workspace sync and acceptance fence as byte reads. */
@@ -2698,19 +2774,51 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     return holdsStoredFile(workspace.fs.db, storedFileSchema.parse(file));
   }
 
-  /** Resource hosts may accept authority after the file queue and Workspace are ready. */
+  /** Ask the Computer briefly, then answer from what is saved, marked if old. */
+  async #readForDisplay(
+    read: ComputerFileByteReadInput,
+    accept: () => void,
+    maximumBytes: number,
+    signal?: AbortSignal,
+  ) {
+    accept();
+    let unknown = await this.#pullForDisplay(signal);
+    const workspace = await this.readyWorkspace();
+    const hosted = this.hostedRoute();
+    if (
+      unknown !== null &&
+      hosted !== undefined &&
+      workspace.restoring(hosted.id) !== null
+    )
+      unknown = new NoSavedVersionError(
+        "Your Computer is waking. Try again in a moment.",
+      );
+    return readSavedFile(
+      new SQLiteWorkspaceProvider(workspace.fs.db),
+      read,
+      maximumBytes,
+      unknown === null || unknown instanceof NoAnswerError
+        ? unknown
+        : new ComputerBackendUnavailableError("backend_unavailable"),
+      accept,
+      signal,
+    );
+  }
+
+  /** Only an explicitly showing read may bypass a waiting file operation. */
   protected async readFileAfterAcceptance(
     input: ComputerPublicationByteReadInput,
     accept: () => void,
     maximumBytes = maximumFileBytes,
+    signal?: AbortSignal,
   ) {
-    const {
-      path,
-      byteOffset = 0,
-      byteLength,
-      requireCurrent,
-    } = publicationReadBytesInputSchema.parse(input);
+    const read = publicationReadBytesInputSchema.parse(input);
+    const { path, byteOffset = 0, byteLength, requireCurrent } = read;
+    signal?.throwIfAborted();
     await this.prepareFiles();
+    // A showing read may answer with a saved copy; publication never may.
+    if (read.purpose === "display" && requireCurrent !== true)
+      return await this.#readForDisplay(read, accept, maximumBytes, signal);
     if (requireCurrent === true) await this.beforeFileQueue();
     return await this.#withBinaryFile(async () => {
       const workspace = await this.readyWorkspace();

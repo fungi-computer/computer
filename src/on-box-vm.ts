@@ -387,12 +387,14 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     schema: z.ZodType<T>,
     body?: VmRequestBody,
     beforeSend?: () => void,
+    signal?: AbortSignal,
   ): Promise<T> {
     return this.#request(
       operation,
       async (response) => schema.parse(await response.json()),
       body,
       beforeSend,
+      signal,
     );
   }
 
@@ -401,7 +403,9 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     read: (response: Response) => Promise<T>,
     body?: VmRequestBody,
     beforeSend?: () => void,
+    caller?: AbortSignal,
   ): Promise<T> {
+    caller?.throwIfAborted();
     let path = `/vms/${this.#vmId}`;
     if (operation === "inventory") path = "/vms";
     else if (operation !== "status") path += `/${operation}`;
@@ -410,7 +414,10 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     const timer = setTimeout(() => {
       deadline.abort();
     }, vmControlTimeoutMs);
-    const signal = deadline.signal;
+    const signal =
+      caller === undefined
+        ? deadline.signal
+        : AbortSignal.any([caller, deadline.signal]);
     try {
       const signed = await signedVmRequest(
         this.#env,
@@ -418,6 +425,7 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
         url,
         body,
       );
+      signal.throwIfAborted();
       beforeSend?.();
       const response = await fetch(url, {
         ...signed,
@@ -431,6 +439,7 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
       }
       return await read(response);
     } catch (cause) {
+      caller?.throwIfAborted();
       if (signal.aborted)
         throw new OnBoxVmTimeoutError({
           operation,
@@ -559,8 +568,8 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
   }
 
   /** The VM as the host service sees it now. */
-  state(): Promise<OnBoxVmState> {
-    return this.#call("status", vmStateSchema);
+  state(signal?: AbortSignal): Promise<OnBoxVmState> {
+    return this.#call("status", vmStateSchema, undefined, undefined, signal);
   }
 
   async status() {
@@ -573,8 +582,8 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
   }
 
   /** Whether the VM is running now; the platform container answers from `ctx.container.running`. */
-  async running(): Promise<boolean> {
-    return (await this.state()).running;
+  async running(signal?: AbortSignal): Promise<boolean> {
+    return (await this.state(signal)).running;
   }
 
   async interceptOutboundHttp(host: string, workspace: WorkspaceRef) {

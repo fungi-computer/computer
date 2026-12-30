@@ -1,3 +1,4 @@
+/* global AbortController, DOMException */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { generateKeyPairSync } from "node:crypto";
@@ -5,6 +6,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
 import { URL } from "node:url";
+import { setImmediate } from "node:timers/promises";
 import {
   importSeamSigner,
   seamBodyDigest,
@@ -23,6 +25,55 @@ const host = new OnBoxVmContainerHost(
   env,
   "a".repeat(64),
 );
+
+test("ending a caller's status checks ends every signed VM status fetch", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let outstanding = 0;
+  const entered = Promise.withResolvers();
+  const signals = [];
+  t.mock.method(globalThis, "fetch", (_url, init) => {
+    outstanding++;
+    signals.push(init.signal);
+    if (signals.length === 7) entered.resolve();
+    return new Promise((_resolve, reject) => {
+      init.signal.addEventListener(
+        "abort",
+        () => {
+          outstanding--;
+          reject(init.signal.reason);
+        },
+        { once: true },
+      );
+    });
+  });
+  const caller = new AbortController();
+  const reason = new DOMException("Display reader left", "AbortError");
+  const outcomes = [];
+  const checks = Array.from({ length: 7 }, () =>
+    host.running(caller.signal).catch((cause) => {
+      outcomes.push(cause);
+    }),
+  );
+  await entered.promise;
+  caller.abort(reason);
+  await setImmediate();
+  try {
+    assert.equal(
+      outstanding,
+      0,
+      "ended readers must retain zero status fetches",
+    );
+    assert.ok(signals.every((signal) => signal.aborted));
+    assert.equal(outcomes.length, 7);
+    assert.ok(
+      outcomes.every((cause) => cause === reason),
+      "cancel is not a VM timeout",
+    );
+  } finally {
+    t.mock.timers.tick(60_000);
+    await Promise.all(checks);
+  }
+});
 
 test("an expired VM destroy request is a typed timeout, not an offline observation", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

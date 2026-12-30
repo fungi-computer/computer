@@ -84,13 +84,16 @@ function hostEndReason(
 }
 
 /**
- * Whether the runtime that is gone ended without saving, by the same records
- * the Computer page tells its owner from.
+ * Whether the runtime that is gone ended without saving. Stricter than what the
+ * Computer page tells its owner: an end nobody told of counts too.
  */
 export function endedWithoutSave(
   storage: WatchdogSqliteOwner,
   backing: HostedBacking,
 ): boolean {
+  if (new RuntimeRecovery(storage).noSafeStop(attachedBackendId(backing)))
+    return true;
+  // A saved stop can still be followed by an end that lost what came after.
   const exit = new ComputerRuntimeUsage(storage.sql, 0).exit(backing);
   return hostEndReason(storage, backing, exit) !== undefined;
 }

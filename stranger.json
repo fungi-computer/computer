@@ -111,6 +111,8 @@
     "package/dist/on-box-vm.js",
     "package/dist/operation-record.d.ts",
     "package/dist/operation-record.js",
+    "package/dist/plain-file-read.d.ts",
+    "package/dist/plain-file-read.js",
     "package/dist/port-access.d.ts",
     "package/dist/port-access.js",
     "package/dist/port-failure.d.ts",

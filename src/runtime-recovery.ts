@@ -155,6 +155,15 @@ export class RuntimeRecovery {
         };
   }
 
+  /**
+   * The last runtime seen on this backend has no stop on record that saved its
+   * files or that its owner agreed to. For a runtime that is gone, that is an
+   * end without a save, whether or not anyone was told of it.
+   */
+  noSafeStop(backendId: string): boolean {
+    return this.current(backendId)?.safe_stop === 0;
+  }
+
   /** The runtime last seen starting on this backend. */
   startedRuntimeId(backendId: string): string | undefined {
     return this.current(backendId)?.runtime_id;
