@@ -148,6 +148,8 @@
     "package/dist/transport-backend.js",
     "package/dist/unsaved-files.d.ts",
     "package/dist/unsaved-files.js",
+    "package/dist/upload-receipts.d.ts",
+    "package/dist/upload-receipts.js",
     "package/dist/vault-references.d.ts",
     "package/dist/vault-references.js",
     "package/dist/workspace-save-deadline.d.ts",

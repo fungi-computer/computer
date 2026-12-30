@@ -870,7 +870,7 @@ for (const [operation, stage] of [
     if (operation === "push")
       await workspace.fs.writeFile("/draft", "before timeout");
     const controller = new globalThis.AbortController();
-    const reason = new Error("saving files timed out after 30s");
+    const reason = new Error("saving files made no progress for 30s");
     let firstSettled = false;
     const first = workspace[operation]("saving", {
       signal: controller.signal,
@@ -1017,7 +1017,7 @@ for (const initiator of ["ready", "save"]) {
   test(`aborting a save ${initiator === "ready" ? "joining" : "starting"} a shared connect cancels only its own wait`, async (t) => {
     const f = connectingWorkspace(t);
     const controller = new globalThis.AbortController();
-    const reason = new Error("saving files timed out after 30s");
+    const reason = new Error("saving files made no progress for 30s");
     const outcome = (promise) =>
       promise.then(
         () => ({ ok: true }),
@@ -1087,7 +1087,7 @@ test(
       );
     await f.closeEntered.promise;
     const controller = new globalThis.AbortController();
-    const reason = new Error("saving files timed out after 30s");
+    const reason = new Error("saving files made no progress for 30s");
     const saving = f.workspace.push("shared", { signal: controller.signal });
     const rejected = assert.rejects(saving, (cause) => cause === reason);
     await new Promise((resolve) => setImmediate(resolve));

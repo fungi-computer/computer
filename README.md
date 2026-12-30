@@ -128,14 +128,35 @@ recovery warning. The Worker never requests disk discard to restart an already
 exited VM. This does not promise that guest writes absent from the last
 Workspace save survive a crash.
 
-Restart allows 30 seconds for its shared Workspace save. Expiry returns
-`save_failed` with “Restart cancelled: saving files timed out after 30s”,
+A Workspace save may take as long as it keeps moving. After 30 seconds in which
+nothing moves, by the save or by the sync it waits behind, Restart returns
+`save_failed` with “Restart cancelled: saving files made no progress for 30s”,
 releases reconnect admission, and prevents a late save from proceeding to
 destruction. A container guest's checkpoint holds a write barrier across the
 snapshot and teardown, rechecked immediately before dispatching destruction.
 Failure, timeout or lost transport refuses Restart and releases the checkpoint.
 Canonical host edits remain in durable Workspace storage. Disk-shim guests
 refuse this checkpoint because external disk writers bypass the VFS barrier.
+
+While a fresh hosted runtime is being filled from the Workspace (a restore),
+file reads answer from the Workspace without waiting for the transfer, and the
+Computer does not sleep. Writes still wait for their sync. A pull never replaces
+a file written in the Workspace since the last push; the next push carries that
+write to the runtime. A member's own machine has no restore and no time limit.
+
+A restore that moves nothing for 120 seconds is abandoned. A pull waits at least
+5 minutes while a runtime walks its folder for what changed, which it cannot
+report; a save still ends after its own 30 seconds without movement. While the
+runtime applies a full push it cannot report, so that wait is 5 minutes, 1
+second for each 512 KiB and 20 ms for each entry. No push or pull may take more
+than 10 minutes plus 1 second for each 512 KiB of it (about 78 minutes for 2
+GiB), except that this never ends an apply wait early. A push also carries the
+folders above each file, so a folder the runtime removed or renamed is made
+again. An abandoned sync marks a restoring runtime unresponsive, which offers
+Restart; the next push sends only what the runtime lacks. A planned stop's save
+keeps one 30-second bound. The log lines `computer_restore_started`,
+`_progress`, `_finished`, `_failed` and `_stalled` carry ids, sizes and
+durations.
 
 The refusal carries `lastSavedAt`. After it, and only for that same runtime, the
 owner may call Restart with `withoutSaving`, giving up the changes since then.

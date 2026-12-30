@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import { words } from "@fungi.computer/cairn";
-import { defineIdFamily } from "@fungi.computer/cairn/id";
+import { computerIds } from "@fungi.computer/computer-contract/computer-id";
 import { z } from "zod";
 import {
   computerSizeSchema,
@@ -26,12 +26,6 @@ const environmentFingerprint = (input: ComputerCreateEnvironment) =>
   createHash("sha256")
     .update(computerCreateEnvironmentIdentity(input))
     .digest("hex");
-
-const computerIds = defineIdFamily({
-  family: "computer",
-  version: 1,
-  kinds: { computer: { prefix: "computer" } },
-});
 
 const rowSchema = z.lazy(() =>
   z.strictObject({

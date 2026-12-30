@@ -1,5 +1,49 @@
 # @fungi.computer/computer
 
+## 0.30.0
+
+### Minor Changes
+
+- Changes since 0.29.19:
+
+  - fix(computer): wait for a pull that still moves before a create, and give up
+    a quiet one
+  - fix(computer): keep an arrived upload droppable and uncount it as it is read
+  - fix(computer): wait for a hosted runtime that walks its folder after a
+    command
+  - fix(computer): give up a guest pull that never finishes before a create
+  - fix(chat): name the upload holder types and settle the reload test's lint
+  - fix(computer): drop the slowest upload of the largest holder when memory is
+    full
+  - fix(computer): keep the size limit behind the wait promised to an apply
+  - fix(chat): hide only file lines that name a real Computer
+  - fix(computer): bound the memory arriving uploads hold in one isolate
+  - fix(computer): begin no idle pass before a held guest reading can be judged
+  - fix(computer): allow for vmd's sample lag and stop deferring an idle stop
+    for ever
+  - fix(computer): keep a Computer up when work begins during its idle save
+  - fix(computer): hold commands, save twice and bill no save when a long save
+    ends a runtime
+  - fix(computer): tell the compiler what a background stop ended
+  - fix(computer): run a stop's save beside the alarm that asked for it
+  - fix(computer): type the folder restore
+  - fix(computer): keep writes made here when a pull follows an unanswered push
+  - fix(computer): keep a forced stop saving and end every sync that goes quiet
+  - fix(computer): receive a sent file before taking the file lane
+  - fix(computer): never lose a write made while a computer is restoring
+  - fix(computer): let the timer alone end a save that nothing moved
+  - fix(computer): drop a read's restore wait once its sync ends
+  - fix(computer): keep a large workspace readable while its computer wakes
+  - feat(chat): attach ordinary files and save them on the Agent's Computer
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.61.0
+  - @fungi.computer/computer-contract@0.7.20
+  - @fungi.computer/knapsack@0.6.27
+
 ## 0.29.19
 
 ### Patch Changes

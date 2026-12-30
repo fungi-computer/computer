@@ -1318,6 +1318,10 @@ test("enforcement confirmation does not begin another idle save while destructio
   try {
     fixture.clock.now += sleepWindow + minute;
     fixture.fleet.takeFacts();
+    // The first failure keeps it up; two hours on, the stop goes ahead.
+    await fixture.fleet.stopAll("Team suspension");
+    fixture.clock.now += forcedSaveCeiling;
+    saves = 0;
     assert.deepEqual(await fixture.fleet.stopAll("Team suspension"), [
       fixture.backing,
     ]);
@@ -1334,62 +1338,418 @@ test("enforcement confirmation does not begin another idle save while destructio
   }
 });
 
-for (const mode of ["suspension", "erasure"]) {
-  for (const failure of ["rejecting", "hanging"]) {
-    for (const vm of [false, true]) {
-      test(`${mode} enforcement destroys and releases after a ${failure} save (${vm ? "VM" : "platform"})`, async (t) => {
-        const { FleetLifecycle } = await import("../dist/fleet/index.js");
-        t.mock.timers.enable({ apis: ["setTimeout"] });
-        const lostSave = new Error("guest refused Workspace pull");
-        const pending = Promise.withResolvers();
-        const { fleet, runtime, database } = idleFleet(t, FleetLifecycle, {
-          vm,
-          backend: {
-            syncRecycledWorkspace: () =>
-              failure === "rejecting"
-                ? Promise.reject(lostSave)
-                : pending.promise,
-          },
-        });
-        try {
-          fleet.takeFacts();
-          // Erasure uses the same suspension stop path in ComputerDO.eraseForTeam.
-          const stopped = fleet.stopAll("Team suspension");
-          await setImmediate();
-          if (failure === "hanging") {
-            t.mock.timers.tick(9_999);
-            await setImmediate();
-            assert.equal(runtime.running, true);
-            t.mock.timers.tick(1);
-            await setImmediate();
-          }
-          assert.equal(runtime.running, false);
-          await stopped;
-          const facts = fleet.takeFacts();
-          assert.ok(facts.some((fact) => fact.kind === "reservation.release"));
-          const diagnostic = facts.find(
-            (fact) =>
-              fact.kind === "diagnostic" &&
-              fact.event === "computer_enforcement_save_lost",
-          );
-          assert.ok(diagnostic);
-          if (failure === "rejecting") assert.equal(diagnostic.cause, lostSave);
-          else
-            assert.match(
-              diagnostic.cause.message,
-              /save timed out after 10000 ms/,
-            );
-          // A late guest failure is consumed, not an unhandled rejection.
-          if (failure === "hanging") pending.reject(lostSave);
-          await setImmediate();
-          assert.equal(runtime.running, false);
-        } finally {
-          database.close();
-        }
-      });
+const forcedSaveCeiling = 2 * 60 * minute;
+const lostSaves = (facts) =>
+  facts.filter((fact) => fact.event === "computer_enforcement_save_lost");
+
+for (const vm of [false, true]) {
+  const host = vm ? "VM" : "platform";
+
+  test(`a forced stop keeps a ${host} runtime whose save fails, until it has failed for 2 hours`, async (t) => {
+    const { FleetLifecycle } = await import("../dist/fleet/index.js");
+    const lostSave = new Error("guest refused Workspace pull");
+    const f = idleFleet(t, FleetLifecycle, {
+      vm,
+      backend: { syncRecycledWorkspace: () => Promise.reject(lostSave) },
+    });
+    try {
+      f.fleet.takeFacts();
+      assert.deepEqual(await f.fleet.stopAll("Team unpaid"), [f.backing]);
+      f.clock.now += forcedSaveCeiling - minute;
+      assert.deepEqual(await f.fleet.stopAll("Team unpaid"), [f.backing]);
+      assert.equal(f.runtime.running, true);
+      assert.deepEqual(lostSaves(f.fleet.takeFacts()), []);
+      f.clock.now += minute;
+      assert.deepEqual(await f.fleet.stopAll("Team unpaid"), []);
+      assert.equal(f.runtime.running, false);
+      const facts = f.fleet.takeFacts();
+      assert.ok(facts.some((fact) => fact.kind === "reservation.release"));
+      assert.equal(lostSaves(facts)[0]?.cause, lostSave);
+    } finally {
+      f.database.close();
     }
-  }
+  });
+
+  test(`a forced stop waits for a ${host} save longer than 10s, and no longer than 2 hours`, async (t) => {
+    const { FleetLifecycle } = await import("../dist/fleet/index.js");
+    for (const finishes of [true, false]) {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const pending = Promise.withResolvers();
+      const f = idleFleet(t, FleetLifecycle, {
+        vm,
+        backend: { syncRecycledWorkspace: () => pending.promise },
+      });
+      try {
+        f.fleet.takeFacts();
+        const stopped = f.fleet.stopAll("Team unpaid");
+        await setImmediate();
+        t.mock.timers.tick(10_000);
+        assert.deepEqual(await stopped, [f.backing]);
+        t.mock.timers.tick(10 * minute);
+        await setImmediate();
+        assert.equal(f.runtime.running, true);
+        if (finishes) pending.resolve();
+        else {
+          f.clock.now += forcedSaveCeiling;
+          t.mock.timers.tick(forcedSaveCeiling);
+        }
+        await setImmediate();
+        assert.equal(f.runtime.running, false);
+        const lost = lostSaves(f.fleet.takeFacts());
+        assert.equal(lost.length, finishes ? 0 : 1);
+        if (!finishes)
+          assert.match(lost[0].cause.message, /did not end in time/);
+      } finally {
+        f.database.close();
+        t.mock.timers.reset();
+      }
+    }
+  });
 }
+
+test("a stop does not hold its caller while a long save runs, and ends the runtime after it", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = Promise.withResolvers();
+  let saves = 0;
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    backend: {
+      syncRecycledWorkspace: () => {
+        saves++;
+        return pending.promise;
+      },
+    },
+  });
+  try {
+    const until = f.clock.now + 15 * minute;
+    for (const attempt of [1, 2]) {
+      const asked = f.fleet.stopAll("Team suspension", until);
+      await setImmediate();
+      t.mock.timers.tick(10_000);
+      assert.deepEqual(await asked, [f.backing], `ask ${attempt} answered`);
+    }
+    assert.equal(saves, 1, "the second ask joins the save under way");
+    assert.equal(f.runtime.running, true);
+    pending.resolve();
+    await setImmediate();
+    assert.equal(f.runtime.running, false);
+  } finally {
+    f.database.close();
+  }
+});
+
+test("no command is admitted while a long idle save's runtime is being ended", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = Promise.withResolvers();
+  const closing = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    beforeStop: async () => {
+      closing.resolve();
+      await gate.promise;
+    },
+    backend: { syncRecycledWorkspace: () => pending.promise },
+  });
+  try {
+    f.clock.now += 60 * minute;
+    const looked = f.fleet.observe();
+    await setImmediate();
+    t.mock.timers.tick(10_000);
+    await looked;
+    pending.resolve();
+    await closing.promise;
+    const seen = [];
+    const command = f.fleet.run(
+      hostGrant("sleeper"),
+      f.backing,
+      async () => void seen.push(f.runtime.running, f.interval().ended),
+    );
+    await setImmediate();
+    assert.deepEqual(seen, [], "it ran on the runtime being ended");
+    gate.resolve();
+    await command;
+    assert.deepEqual(seen, [false, true]);
+  } finally {
+    f.database.close();
+  }
+});
+
+test("a long forced save is followed by a second before the runtime ends", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = Promise.withResolvers();
+  let saves = 0;
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    backend: {
+      syncRecycledWorkspace: () =>
+        ++saves === 1 ? first.promise : Promise.resolve(),
+    },
+  });
+  try {
+    const asked = f.fleet.stopAll("Team suspension", f.clock.now);
+    await setImmediate();
+    t.mock.timers.tick(10_000);
+    await asked;
+    f.clock.now += 60 * minute;
+    first.resolve();
+    await setImmediate();
+    assert.equal(saves, 2);
+    assert.equal(f.runtime.running, false);
+  } finally {
+    f.database.close();
+  }
+});
+
+test("the Team does not pay for a save whose transfer keeps the guest busy", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const guest = { lastActive: 0 };
+  const changes = { unsaved: true };
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    inventory: async () => [
+      { id: "sleeper", runtimeId: "runtime-one", ...guest },
+    ],
+    backend: {
+      // Five minutes over the tap: vmd reads it as the guest at work.
+      syncRecycledWorkspace: async () => {
+        if (!changes.unsaved) return;
+        f.clock.now += 5 * minute;
+        guest.lastActive = f.clock.now;
+      },
+    },
+  });
+  try {
+    f.clock.now += 60 * minute;
+    const savedFrom = f.clock.now;
+    await f.fleet.stopIdleRuntime("runtime-one");
+    changes.unsaved = false;
+    f.clock.now += 18_000;
+    await f.fleet.stopIdleRuntime("runtime-one");
+    assert.equal(f.runtime.running, false, "its own save kept it awake");
+    assert.ok(f.interval().observedAt <= savedFrom, "the save was billed");
+  } finally {
+    f.database.close();
+  }
+});
+
+/**
+ * An idle Computer on a vmd that reads its guest once a second, so what it says
+ * is a second old. `working` is whether the guest moves its clock now.
+ */
+function laggingGuest(t, FleetLifecycle, { save }) {
+  const guest = { working: false, lastActive: 0 };
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    inventory: async () => {
+      if (guest.working) guest.lastActive = f.clock.now - 1000;
+      return [
+        {
+          id: "sleeper",
+          runtimeId: "runtime-one",
+          lastActive: guest.lastActive,
+        },
+      ];
+    },
+    backend: { syncRecycledWorkspace: async () => save({ f, guest }) },
+  });
+  const asked = [];
+  t.mock.method(f.fleet, "armRuntimeWatch", async (due) => {
+    asked.push(due);
+  });
+  /** The next look, exactly when the idle stop asked for it. */
+  const look = async () => {
+    const due = Math.min(...asked.filter((at) => at > f.clock.now));
+    assert.ok(Number.isFinite(due), "no further look was asked for");
+    f.clock.now = due;
+    await f.fleet.observe();
+  };
+  f.clock.now += 60 * minute;
+  return { ...f, guest, look };
+}
+
+test("work the guest starts during an idle save keeps the Computer up", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const f = laggingGuest(t, FleetLifecycle, {
+    // Only the first copy is long: a later one finds nothing to send.
+    save: ({ f, guest }) => {
+      if (!guest.working) f.clock.now += minute;
+      guest.working = true;
+    },
+  });
+  try {
+    await f.fleet.stopIdleRuntime("runtime-one");
+    assert.equal(f.runtime.running, true, "the save's window hid the job");
+    await f.look();
+    assert.equal(f.runtime.running, true, "a second-old reading ended it");
+  } finally {
+    f.database.close();
+  }
+});
+
+for (const seconds of [6, 60]) {
+  test(`a job started mid-save survives ${seconds}s saves, whoever wakes the Computer`, async (t) => {
+    const { FleetLifecycle } = await import("../dist/fleet/index.js");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const guest = { working: false, lastActive: 0 };
+    let saves = 0;
+    const f = idleFleet(t, FleetLifecycle, {
+      vm: true,
+      inventory: async () => {
+        if (guest.working) guest.lastActive = f.clock.now - 1000;
+        return [
+          {
+            id: "sleeper",
+            runtimeId: "runtime-one",
+            lastActive: guest.lastActive,
+          },
+        ];
+      },
+      backend: {
+        syncRecycledWorkspace: () => {
+          saves++;
+          guest.working = true;
+          return new Promise((done) =>
+            globalThis.setTimeout(done, seconds * 1000),
+          );
+        },
+      },
+    });
+    const wakes = [];
+    t.mock.method(f.fleet, "armRuntimeWatch", async (due) => {
+      wakes.push(due);
+    });
+    try {
+      f.clock.now += 60 * minute;
+      wakes.push(f.clock.now);
+      const looks = [];
+      for (let second = 0; second < 600; second++) {
+        const due = wakes.findIndex((at) => at <= f.clock.now);
+        if (due >= 0) {
+          wakes.splice(due, 1);
+          looks.push(f.fleet.observe());
+        }
+        for (let turn = 0; turn < 5; turn++) await setImmediate();
+        f.clock.now += 1000;
+        t.mock.timers.tick(1000);
+      }
+      await Promise.all(looks);
+      assert.equal(f.runtime.running, true, `ended after ${saves} saves`);
+      assert.equal(saves, 2, "only the pass the job began in saves");
+    } finally {
+      f.database.close();
+    }
+  });
+}
+
+test("no idle pass or idle-only stop begins before a held reading can be judged", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  let saves = 0;
+  const f = laggingGuest(t, FleetLifecycle, {
+    save: ({ f, guest }) => {
+      saves++;
+      f.clock.now += minute;
+      guest.lastActive = f.clock.now;
+    },
+  });
+  try {
+    await f.fleet.stopIdleRuntime("runtime-one");
+    const held = saves;
+    await f.fleet.observe();
+    await f.fleet.stopIdleRuntime("runtime-one");
+    assert.equal(
+      await f.fleet.saveAndStop({
+        hostId: "host-one",
+        runtimeId: "runtime-one",
+        deadlineAt: f.clock.now + 40_000,
+        cause: "made-room",
+        onlyIfIdle: true,
+      }),
+      "in-use",
+    );
+    assert.equal(saves, held);
+    assert.equal(f.runtime.running, true);
+    await f.look();
+    assert.ok(saves > held, "the pass it asked for runs");
+  } finally {
+    f.database.close();
+  }
+});
+
+test("a Computer whose every save reads as work still sleeps, unbilled", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  let saves = 0;
+  const f = laggingGuest(t, FleetLifecycle, {
+    save: ({ f, guest }) => {
+      saves++;
+      f.clock.now += 5 * minute;
+      guest.lastActive = f.clock.now;
+    },
+  });
+  try {
+    const savedFrom = f.clock.now;
+    await f.fleet.stopIdleRuntime("runtime-one");
+    for (let looks = 0; looks < 10 && f.runtime.running; looks++)
+      await f.look();
+    assert.equal(f.runtime.running, false);
+    assert.equal(saves, 8, "the first pass and three more, twice each");
+    assert.ok(f.interval().observedAt <= savedFrom, "a save was billed");
+    assert.equal(
+      f.fleet
+        .takeFacts()
+        .filter((fact) => fact.event === "computer_idle_stop_deferred_out")
+        .length,
+      1,
+    );
+  } finally {
+    f.database.close();
+  }
+});
+
+test("a Team resumed while its Computer saves keeps the Computer", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const pending = Promise.withResolvers();
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    backend: { syncRecycledWorkspace: () => pending.promise },
+  });
+  try {
+    let suspended = true;
+    const stopped = f.fleet.stopAll(
+      "Team suspension",
+      f.clock.now,
+      () => suspended,
+    );
+    await setImmediate();
+    suspended = false;
+    pending.resolve();
+    assert.deepEqual(await stopped, [f.backing]);
+    assert.equal(f.runtime.running, true);
+  } finally {
+    f.database.close();
+  }
+});
+
+test("a forced stop's two hours count from the grace's end, across restarts", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const lostSave = new Error("guest refused Workspace pull");
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: true,
+    backend: { syncRecycledWorkspace: () => Promise.reject(lostSave) },
+  });
+  try {
+    // As after a restart: nothing remembers an earlier try.
+    const graceEnded = f.clock.now - forcedSaveCeiling;
+    assert.deepEqual(await f.fleet.stopAll("Team unpaid", graceEnded), []);
+    assert.equal(f.runtime.running, false);
+    assert.equal(lostSaves(f.fleet.takeFacts())[0]?.cause, lostSave);
+  } finally {
+    f.database.close();
+  }
+});
 
 test("a stop that must save first keeps the runtime up until its time is over", async (t) => {
   const { FleetLifecycle } = await import("../dist/fleet/index.js");
@@ -1412,7 +1772,12 @@ test("a stop that must save first keeps the runtime up until its time is over", 
       refused,
     );
     assert.ok(!facts.some((fact) => fact.kind === "reservation.release"));
+    // Its time over, a failing save still has its two hours.
     f.clock.now = until;
+    assert.deepEqual(await f.fleet.stopAll("Team suspension", until), [
+      f.backing,
+    ]);
+    f.clock.now += forcedSaveCeiling;
     assert.deepEqual(await f.fleet.stopAll("Team suspension", until), []);
     assert.equal(f.runtime.running, false);
   } finally {
@@ -1633,7 +1998,7 @@ test("a save that keeps failing names its cause and time, and is told once a day
   failure = new WorkspaceSaveTimedOutError();
   await watch(4 * 60);
   assert.deepEqual(fleet.takeStuckSaves(), [{ cause: "slow", since }]);
-  assert.match(notice(), /more to save than fits/u);
+  assert.match(notice(), /Saving stopped moving/u);
   // A failure nobody repeated says nothing about now.
   clock.now += 25 * 60 * minute;
   assert.deepEqual(fleet.takeStuckSaves(), []);
@@ -1754,13 +2119,14 @@ test("a bump saves before it stops, says why, and the next wake clears it", asyn
 
 test("a save check saves once and leaves the Computer running, or says it cannot", async (t) => {
   const { FleetLifecycle } = await import("../dist/fleet/index.js");
-  let saves = 0;
+  const saves = [];
   const f = bumpedFleet(t, FleetLifecycle, {
-    save: async () => void saves++,
+    save: async (_files, options) => void saves.push(options),
   });
   const check = { cause: "host-update", saveOnly: true };
   assert.equal(await f.bump(check), "saved");
-  assert.equal(saves, 1);
+  // A planned stop asks for the save with one total bound.
+  assert.deepEqual(saves, [{ planned: true }]);
   assert.equal(f.files.workspace, "last terminal edit");
   assert.equal(await f.bump({ ...check, runtimeId: "old" }), "superseded");
   assert.deepEqual(f.destroyed, []);
@@ -2268,10 +2634,13 @@ test("a save that failed to store files ends nothing but an agreed Stop, a suspe
     "Your files were saved, except: /workspace/a.db.",
   );
 
-  // Suspension saves what it can and ends it at once.
+  // Suspension saves what it can, and ends it after two hours of that.
   const suspended = bumpedFleet(t, FleetLifecycle, failing);
   t.mock.method(console, "error", () => undefined);
   t.mock.method(console, "warn", () => undefined);
+  await suspended.fleet.stopAll("Team suspended");
+  assert.equal(suspended.runtime.running, true);
+  suspended.clock.now += forcedSaveCeiling;
   assert.deepEqual(await suspended.fleet.stopAll("Team suspended"), []);
   assert.equal(suspended.runtime.running, false);
 
@@ -2771,7 +3140,7 @@ test("adding durable exit observations preserves seeded usage and activity rows"
 
 for (const vm of [false, true]) {
   for (const durable of [false, true]) {
-    test(`idle stop saves exactly once (${vm ? "VM" : "platform"}, ${durable ? "durable job" : "direct"})`, async (t) => {
+    test(`idle stop saves twice (${vm ? "VM" : "platform"}, ${durable ? "durable job" : "direct"})`, async (t) => {
       const { FleetLifecycle } = await import("../dist/fleet/index.js");
       let saves = 0;
       const fixture = idleFleet(t, FleetLifecycle, {
@@ -2787,7 +3156,7 @@ for (const vm of [false, true]) {
         if (durable)
           await fixture.fleet.stopIdleRuntime(fixture.interval().runtimeId);
         else await fixture.fleet.observe();
-        assert.equal(saves, 1);
+        assert.equal(saves, 2);
         assert.equal(fixture.destroyed.length, 1);
       } finally {
         fixture.database.close();

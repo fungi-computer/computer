@@ -9,7 +9,7 @@ const missingPath = z.object({ code: z.literal("ENOENT") });
 
 /** Real SQLite Workspace and leased SDK stub; no execution backend is needed. */
 export class FilesRpcProof extends ComputerDO {
-  #guest: "absent" | "ahead" | "unreadable" | "unanswered" = "absent";
+  #guest: "absent" | "ahead" | "unreadable" | "unanswered" | "stuck" = "absent";
 
   /** No backend, until a proof runs the stand-in container below. */
   protected override attachedBackends(): HostedBacking[] {
@@ -18,11 +18,11 @@ export class FilesRpcProof extends ComputerDO {
 
   /**
    * Stand in for a running container: `ahead` holds a file the Workspace has
-   * not pulled yet, `unreadable` fails its pull, and `unanswered` cannot be
-   * asked whether it runs.
+   * not pulled yet, `unreadable` fails its pull, `stuck` never finishes one,
+   * and `unanswered` cannot be asked whether it runs.
    */
   runGuest(
-    guest: "absent" | "ahead" | "unreadable" | "unanswered",
+    guest: "absent" | "ahead" | "unreadable" | "unanswered" | "stuck",
   ): Promise<void> {
     this.#guest = guest;
     return Promise.resolve();
@@ -42,6 +42,8 @@ export class FilesRpcProof extends ComputerDO {
     const workspace = await super.readyWorkspace();
     workspace.push = () => Promise.resolve(0);
     workspace.pull = async () => {
+      if (this.#guest === "stuck")
+        return await Promise.withResolvers<never>().promise;
       if (this.#guest === "unreadable") throw new Error("guest unreadable");
       await workspace.fs.writeFile("/new/guest.txt", "from the guest");
       return { applied: 1, skipped: [] };
@@ -58,6 +60,27 @@ export class FilesRpcProof extends ComputerDO {
       "CREATE TRIGGER proof_full BEFORE INSERT ON vfs_chunks BEGIN SELECT RAISE(ABORT, 'database or disk is full: SQLITE_FULL'); END",
     );
     return Promise.resolve();
+  }
+
+  /** A create as a resource host makes it, and what stopped it. */
+  async createOrCause(path: string) {
+    try {
+      await this.writeFileAfterAcceptance(
+        { path, exclusive: true },
+        byteStream("new"),
+        () => undefined,
+      );
+      return "created";
+    } catch (error) {
+      return error instanceof Error && error.cause instanceof Error
+        ? error.cause.name
+        : String(error);
+    }
+  }
+
+  /** A sender's file, as a resource host passes it on. */
+  sendFile(path: string, content: ReadableStream<Uint8Array>) {
+    return this.writeFileAfterAcceptance({ path }, content, () => undefined);
   }
 
   /** One byte read as a resource host makes it, without its body. */
@@ -118,11 +141,13 @@ type FilesNamespace = Readonly<{
   ): ReturnType<ComputerNamespace["getByName"]> &
     Pick<
       FilesRpcProof,
+      | "createOrCause"
       | "deleteRevisions"
       | "fillStorage"
       | "holdsStoredFile"
       | "mountReadOnly"
       | "readFacts"
+      | "sendFile"
       | "runGuest"
       | "statFacts"
       | "storedFileAt"
@@ -630,6 +655,53 @@ export default {
         raced: raced.sort(),
         kept,
         ordinary: await workspace.fs.readFile("/new/a.txt", "utf8"),
+      });
+    }
+    if (path === "/stuck") {
+      await computer.runGuest("stuck");
+      // Both wait on the one file lane: the second only gets it once the
+      // pull is given up.
+      const stuck = computer.createOrCause("/new/stuck.txt");
+      await scheduler.wait(500);
+      const after = computer
+        .sendFile("/new/after.txt", byteStream("x"))
+        .then(() => "written");
+      const given = await Promise.race([
+        Promise.all([stuck, after]),
+        scheduler.wait(45_000).then(() => "still waiting"),
+      ]);
+      await computer.runGuest("absent");
+      return Response.json({ given });
+    }
+    if (path === "/stalled") {
+      await computer.writeFile({ path: "/new/seed.txt" }, byteStream("seed"));
+      let arriving: ReadableByteStreamController | undefined;
+      const write = computer
+        .sendFile(
+          "/new/slow.bin",
+          new ReadableStream({
+            type: "bytes",
+            start(controller) {
+              arriving = controller;
+              controller.enqueue(new TextEncoder().encode("first "));
+            },
+          }),
+        )
+        .then(
+          () => "written",
+          (error: unknown) => (error instanceof Error ? error.message : "?"),
+        );
+      await scheduler.wait(500);
+      const read = await Promise.race([
+        computer.readFacts("/new/seed.txt", 0).then(({ length }) => length),
+        scheduler.wait(5_000).then(() => "waiting"),
+      ]);
+      arriving?.enqueue(new TextEncoder().encode("last"));
+      arriving?.close();
+      return Response.json({
+        read,
+        write: await write,
+        saved: await workspace.fs.readFile("/new/slow.bin", "utf8"),
       });
     }
     return new Response(null, { status: 404 });

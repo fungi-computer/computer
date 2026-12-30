@@ -118,9 +118,33 @@ export type ComputerStopRequest = Readonly<{
   unanswerable?: boolean | undefined;
 }>;
 /** Whether a runtime may end unsaved: never, regardless, or once its owner agreed. */
+/**
+ * How long past its grace a forced stop may go on saving, or failing to save,
+ * before the runtime ends with files unsaved.
+ */
+const forcedSaveCeilingMs = 2 * 60 * 60_000;
+/** How long a caller waits for a stop's save; the save then runs on alone. */
+const stopAnswerMs = 10_000;
+/** vmd averages tap bytes and CPU over 10 s, so a save's traffic still marks
+ * the guest active for that long after it. */
+const saveTrailMs = 15_000;
+/** vmd reads the guest every second, so its newest reading may be that old. */
+const guestSampleLagMs = 2_000;
+/** An idle stop waits for a clearer reading at most this many times in a row. */
+const maxIdleDeferrals = 3;
+
+/** A stop that is Fungi's own: unpaid, suspended. */
+type ForcedStop = Readonly<{
+  /** Still within its grace: the runtime ends only once its files are saved. */
+  required: boolean;
+  graceEndsAt: number | undefined;
+  /** Asked after the save, which may have outlasted the reason to stop. */
+  stillWanted: () => boolean;
+}>;
+
 type RuntimeSave =
+  | Readonly<{ tried: { saved: true } | { saved: false; cause: unknown } }>
   | "required"
-  | "best-effort"
   | "none"
   | Readonly<{ asksOwner: true; request: ComputerStopRequest }>;
 
@@ -191,7 +215,10 @@ export type FleetLifecyclePorts = Readonly<{
     syncRecycledWorkspace: (
       backing: HostedBacking,
       runtimeId?: string,
-      options?: Readonly<{ asksOwner?: boolean | undefined }>,
+      options?: Readonly<{
+        asksOwner?: boolean | undefined;
+        planned?: true | undefined;
+      }>,
     ) => Promise<void>;
     attachedBackends: () => readonly AttachedBackend[];
     describeBackends: () => AttachedBackendView[];
@@ -444,6 +471,23 @@ export class FleetLifecycle {
   #stopping: Promise<void> | undefined;
   /** Stops under way that already own this runtime's end. */
   #destroying = 0;
+  /** Runtimes being ended after a save, from the last check through the destroy. */
+  readonly #ending = new Set<Promise<void>>();
+  /** When each runtime's saves ran; see `recordGuestActivity`. */
+  readonly #saveWindows = new Map<string, { from: number; to: number }[]>();
+  /** Runtimes whose last guest reading cannot yet be told from a save's own
+   * traffic, each with when it can. */
+  readonly #unclear = new Map<string, number>();
+  /** Idle stops put off, by runtime: how often in a row since its activity
+   * `since`, and before when no other may begin. */
+  readonly #deferred = new Map<
+    string,
+    { since: number; count: number; until: number }
+  >();
+  /** Stops saving now, by backend; see `awaitStop`. */
+  readonly #stops = new Map<string, Promise<void>>();
+  /** When a stop with no grace of its own was first asked, by runtime. */
+  readonly #forcedSince = new Map<string, number>();
   #facts: FleetLifecycleFact[] = [];
 
   constructor(private readonly ports: FleetLifecyclePorts) {
@@ -758,6 +802,8 @@ export class FleetLifecycle {
    * reach the Hub itself. Recording it as Hub activity keeps one clock for the
    * idle window and for billing, which never runs past it. Every observation
    * and every stop records it first, so no exit leaves guest work unbilled.
+   * A save's own transfer moves the guest's clock too, so a reading from while
+   * one ran is not activity: the Team never pays for the save itself.
    */
   private async recordGuestActivity(
     runtimeId: string,
@@ -772,6 +818,21 @@ export class FleetLifecycle {
       (entry) => entry.id === this.ports.backend.state.id.toString(),
     );
     if (vm?.runtimeId !== runtimeId) return;
+    const windows = this.#saveWindows.get(runtimeId) ?? [];
+    const saving = windows.find(
+      ({ from, to }) => vm.lastActive >= from && vm.lastActive <= to,
+    );
+    if (saving !== undefined) {
+      // Work begun during a save reads the same until a sample taken after
+      // the trail can have reached us. A save begun within the trail extends it.
+      let to = saving.to;
+      for (const next of windows)
+        if (next.from >= saving.from && next.from <= to)
+          to = Math.max(to, next.to);
+      const clearAt = Math.min(to, now + saveTrailMs) + guestSampleLagMs;
+      if (now < clearAt) this.#unclear.set(runtimeId, clearAt);
+      return saving.from;
+    }
     this.usage.touchActivity(backing, Math.min(vm.lastActive, now));
     return vm.lastActive;
   }
@@ -824,19 +885,19 @@ export class FleetLifecycle {
         await this.ports.idleStop(runtimeId);
         return { running: true, at: this.billedThrough(runtimeId, now) };
       }
+      const sleep = { ended: false };
       try {
-        // Save the files before the runtime goes: a failed save keeps it up.
-        // A write made directly on the VM (SSH, a served port) between this
-        // save and the destroy is lost: an accepted, save-length window.
-        await this.destroyRuntime(backing, "Computer idle timeout");
+        await this.awaitStop(backing, async () => {
+          sleep.ended = await this.saveThenSleep(runtimeId, backing);
+        });
       } catch (cause) {
         this.diagnostic("computer_idle_stop_failed", "idle_stop", cause);
         // It stays up, its idle time unbilled, until a save works, someone
         // stops it or its Team has no credit for a day (`SaveFailures`).
         return { running: true, at: this.billedThrough(runtimeId, now) };
       }
-      // The sleep ended every command still running on this backend; say so.
-      this.ports.backend.endedByIdleSleep(attachedBackendId(backing));
+      if (!sleep.ended)
+        return { running: true, at: this.billedThrough(runtimeId, now) };
       return { running: false, at: this.billedThrough(runtimeId, now) };
     }
     return { running, at: this.billedThrough(runtimeId, exitedAt) };
@@ -863,6 +924,7 @@ export class FleetLifecycle {
    */
   async saveAndStop(raw: SaveAndStopInput): Promise<SaveAndStopResult> {
     const input = saveAndStopSchema.parse(raw);
+    if (this.#ending.size > 0) return "busy";
     while (this.inRuntimeMaintenance) await this.awaitRuntimeMaintenance();
     const stopping = this.performPlannedStop(input);
     // Waiting operations only need the end of this attempt, not its failure.
@@ -892,10 +954,15 @@ export class FleetLifecycle {
           row.backing.hostId !== input.hostId))
     )
       return "superseded";
-    if (this.#startingHosted > 0 || this.#destroying > 0) return "busy";
+    if (
+      this.#startingHosted > 0 ||
+      this.#destroying > 0 ||
+      this.#stops.size > 0
+    )
+      return "busy";
     const { backing, runtimeId } = row;
     if (input.saveOnly) {
-      await this.saveWorkspace(backing, runtimeId);
+      await this.saveWorkspace(backing, runtimeId, { planned: true });
       return "saved";
     }
     const now = Date.now();
@@ -915,13 +982,14 @@ export class FleetLifecycle {
       input.cause === "made-room"
         ? this.working(runtimeId, backing, now, guestActive)
         : this.inUse(runtimeId, backing, now);
-    if (input.onlyIfIdle && busy) return "in-use";
+    if (input.onlyIfIdle && (busy || this.awaitsClearReading(runtimeId, now)))
+      return "in-use";
     const beforeDeadline = () => {
       if (Date.now() >= input.deadlineAt) throw new PlannedStopExpiredError();
     };
     try {
       await saveTwice(
-        () => this.saveWorkspace(backing, runtimeId),
+        () => this.saveWorkspace(backing, runtimeId, { planned: true }),
         beforeDeadline,
       );
       if (
@@ -1050,12 +1118,151 @@ export class FleetLifecycle {
       .find((runtime) => runtime.runtimeId === runtimeId);
     const now = Date.now();
     if (row === undefined || this.hasPendingOperations) return;
-    const token = this.usage.slotToken(runtimeId);
     await this.recordGuestActivity(runtimeId, row.backing, now);
     if (!this.sleepDue(runtimeId, now)) return;
-    await this.destroyRuntime(row.backing, "Computer idle timeout");
-    this.ports.backend.endedByIdleSleep(attachedBackendId(row.backing));
-    this.closeStoppedRuntime(runtimeId, token, now);
+    await this.awaitStop(row.backing, async () => {
+      await this.saveThenSleep(runtimeId, row.backing);
+    });
+  }
+
+  /**
+   * Start a stop that saves first, or join the one under way, and wait briefly:
+   * a long save must not hold the alarm or the queue that asked for it.
+   */
+  private async awaitStop(
+    backing: HostedBacking,
+    stop: () => Promise<void>,
+  ): Promise<void> {
+    const id = attachedBackendId(backing);
+    let run = this.#stops.get(id);
+    if (run === undefined) {
+      run = stop().finally(() => this.#stops.delete(id));
+      this.#stops.set(id, run);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unanswered = new Promise<"unanswered">((resolve) => {
+      timer = setTimeout(() => {
+        resolve("unanswered");
+      }, stopAnswerMs);
+    });
+    try {
+      if ((await Promise.race([run, unanswered])) !== "unanswered") return;
+    } finally {
+      clearTimeout(timer);
+    }
+    this.ports.alarm.waitUntil(
+      run.then(
+        // Look at once, so that what it ended is recorded.
+        () => this.armRuntimeWatch(Date.now()),
+        (cause: unknown) => {
+          this.diagnostic("computer_stop_save_failed", "stop_save", cause);
+        },
+      ),
+    );
+  }
+
+  /**
+   * Nothing new is admitted while `end` runs. Call it with no wait since the
+   * check that the runtime may go: `end` starts before this yields.
+   */
+  private async whileEnding(end: () => Promise<void>): Promise<void> {
+    const over = Promise.withResolvers<undefined>();
+    this.#ending.add(over.promise);
+    try {
+      await end();
+    } finally {
+      this.#ending.delete(over.promise);
+      over.resolve(undefined);
+    }
+  }
+
+  private async runtimeUp(backing: HostedBacking): Promise<boolean> {
+    return backing.kind === "on-box-vm"
+      ? (await this.ports.backend.onBoxVmHost(backing.hostId).state()).running
+      : this.ports.backend.state.container?.running === true;
+  }
+
+  /**
+   * A reading that could not be judged holds until `clearAt`: before then no
+   * idle pass begins and nothing ends the runtime as idle, whoever asks.
+   */
+  private awaitsClearReading(runtimeId: string, now: number): boolean {
+    return now < (this.#deferred.get(runtimeId)?.until ?? 0);
+  }
+
+  /**
+   * Save an idle runtime and end it, unless it was used meanwhile. Every idle
+   * pass begins here.
+   */
+  private async saveThenSleep(
+    runtimeId: string,
+    backing: HostedBacking,
+  ): Promise<boolean> {
+    const held = this.#deferred.get(runtimeId);
+    if (held !== undefined && this.awaitsClearReading(runtimeId, Date.now())) {
+      await this.armRuntimeWatch(held.until);
+      return false;
+    }
+    // Save the files before the runtime goes: a failed save keeps it up. A
+    // write made directly on the VM (SSH, a served port) during the second,
+    // short save can be lost: an accepted window.
+    // Never connect to a sleeping runtime merely to stop it again.
+    if (await this.runtimeUp(backing))
+      try {
+        await saveTwice(
+          () => this.saveWorkspace(backing, runtimeId),
+          () => undefined,
+        );
+      } catch (cause) {
+        throw new ComputerSaveFailedError(cause);
+      }
+    const token = this.usage.slotToken(runtimeId);
+    const now = Date.now();
+    this.#unclear.delete(runtimeId);
+    await this.recordGuestActivity(runtimeId, backing, now);
+    if (
+      this.openRuntimeId(backing) !== runtimeId ||
+      this.hasPendingOperations ||
+      !this.sleepDue(runtimeId, now)
+    )
+      return false;
+    const clearAt = this.#unclear.get(runtimeId);
+    if (clearAt !== undefined && this.deferIdleStop(runtimeId, now, clearAt)) {
+      // Look again then: running work will have moved the clock past the save.
+      await this.armRuntimeWatch(clearAt);
+      return false;
+    }
+    this.#deferred.delete(runtimeId);
+    await this.whileEnding(async () => {
+      await this.destroyRuntime(backing, "Computer idle timeout", {
+        tried: { saved: true },
+      });
+      // The sleep ended every command still running on this backend; say so.
+      this.ports.backend.endedByIdleSleep(attachedBackendId(backing));
+      // Recorded before anything waiting here runs, so that it starts anew.
+      this.closeStoppedRuntime(runtimeId, token, now);
+    });
+    return true;
+  }
+
+  /**
+   * Whether an idle stop may wait once more. A Computer whose every save reads
+   * as its guest at work would otherwise never sleep.
+   */
+  private deferIdleStop(
+    runtimeId: string,
+    now: number,
+    until: number,
+  ): boolean {
+    const since = this.usage.lastActivity(runtimeId, now) ?? now;
+    const before = this.#deferred.get(runtimeId);
+    const count = before?.since === since ? before.count : 0;
+    if (count >= maxIdleDeferrals) {
+      this.diagnostic("computer_idle_stop_deferred_out", "save_activity");
+      return false;
+    }
+    this.#deferred.set(runtimeId, { since, count: count + 1, until });
+    return true;
   }
 
   /** Accept only an exit for the currently open runtime on its pinned backing. */
@@ -1200,7 +1407,11 @@ export class FleetLifecycle {
    * wait, the first to resume may already have started the next stop.
    */
   get inRuntimeMaintenance(): boolean {
-    return this.#observing !== undefined || this.#stopping !== undefined;
+    return (
+      this.#observing !== undefined ||
+      this.#stopping !== undefined ||
+      this.#ending.size > 0
+    );
   }
 
   /**
@@ -1213,6 +1424,7 @@ export class FleetLifecycle {
     while (this.inRuntimeMaintenance) {
       await this.#observing;
       await this.#stopping;
+      await Promise.all(this.#ending);
     }
   }
 
@@ -1319,20 +1531,24 @@ export class FleetLifecycle {
   }
 
   /**
-   * Stop all known runtimes and report any still running. Before `saveUntil` a
-   * runtime ends only once its files are saved, so the caller asks again; from
-   * then on, or without it, one last save is tried and the runtime ends.
+   * Stop all known runtimes and report any still running, so the caller asks
+   * again. Before `saveUntil` a runtime ends only once its files are saved.
+   * From then on, or without it, it also ends once saving has failed for
+   * `forcedSaveCeilingMs`; a save that is still moving files runs on.
    */
   async stopAll(
     reason: string,
     saveUntil?: number | "no-save",
+    stillWanted: () => boolean = () => true,
   ): Promise<HostedBacking[]> {
-    const save =
+    const save: ForcedStop | "none" =
       saveUntil === "no-save"
         ? "none"
-        : saveUntil !== undefined && Date.now() < saveUntil
-          ? "required"
-          : "best-effort";
+        : {
+            required: saveUntil !== undefined && Date.now() < saveUntil,
+            graceEndsAt: saveUntil,
+            stillWanted,
+          };
     this.usage.ensure();
     await this.recordOpenGuestActivity();
     // An erasure cannot wait for a retired host to come back: it never will.
@@ -1400,28 +1616,79 @@ export class FleetLifecycle {
   private async stopOrKeep(
     backing: HostedBacking,
     reason: string,
-    save: "required" | "best-effort" | "none",
+    save: ForcedStop | "none",
   ): Promise<void> {
     try {
-      await this.destroyRuntime(backing, reason, save);
+      if (save === "none") await this.destroyRuntime(backing, reason, "none");
+      else
+        await this.awaitStop(backing, () =>
+          this.forceStop(backing, reason, save),
+        );
     } catch (cause) {
       if (!(cause instanceof ComputerSaveFailedError)) throw cause;
       this.diagnostic("computer_enforcement_save_retry", reason, cause.cause);
     }
   }
+
+  /**
+   * Save, then end the runtime if that is still wanted. Its files are lost only
+   * once `forcedSaveCeilingMs` has passed since the grace ended, which is stored
+   * by the caller, so a restart does not start it over.
+   */
+  private async forceStop(
+    backing: HostedBacking,
+    reason: string,
+    { required, graceEndsAt, stillWanted }: ForcedStop,
+  ): Promise<void> {
+    const runtimeId = this.openRuntimeId(backing);
+    const running = await this.runtimeUp(backing);
+    // Nothing to save: the runtime is ended without one.
+    if (!running) return this.destroyRuntime(backing, reason, "none");
+    const key = `${attachedBackendId(backing)}:${runtimeId ?? ""}`;
+    const first = this.#forcedSince.get(key) ?? Date.now();
+    this.#forcedSince.set(key, first);
+    const endsAt = (graceEndsAt ?? first) + forcedSaveCeilingMs;
+    const tried = await this.saveForForcedStop(
+      backing,
+      runtimeId,
+      Math.max(stopAnswerMs, endsAt - Date.now()),
+    );
+    // Resumed or paid while it saved, or another runtime by now: leave it.
+    if (!stillWanted() || this.openRuntimeId(backing) !== runtimeId) return;
+    if (
+      !tried.saved &&
+      (required || (runtimeId !== undefined && Date.now() < endsAt))
+    )
+      throw new ComputerSaveFailedError(tried.cause);
+    await this.whileEnding(() =>
+      this.destroyRuntime(backing, reason, { tried }),
+    );
+    this.#forcedSince.delete(key);
+  }
   /** Every save of a hosted runtime, so one that keeps failing is noticed. */
   private async saveWorkspace(
     backing: HostedBacking,
     runtimeId: string | undefined,
-    options?: Readonly<{ asksOwner?: boolean | undefined }>,
+    options?: Readonly<{
+      asksOwner?: boolean | undefined;
+      planned?: true | undefined;
+    }>,
   ): Promise<void> {
     const failures = new SaveFailures(this.ports.storage);
+    const window = { from: 0, to: Number.POSITIVE_INFINITY };
+    if (runtimeId !== undefined) {
+      // Read the guest's clock before the save's own traffic moves it.
+      await this.recordGuestActivityBestEffort(runtimeId, backing, Date.now());
+      window.from = Date.now();
+      const windows = this.#saveWindows.get(runtimeId) ?? [];
+      this.#saveWindows.set(runtimeId, [...windows, window]);
+    }
     try {
-      await this.ports.backend.syncRecycledWorkspace(
-        backing,
-        runtimeId,
-        options,
-      );
+      await this.ports.backend
+        .syncRecycledWorkspace(backing, runtimeId, options)
+        .finally(() => {
+          window.to = Date.now() + saveTrailMs;
+        });
     } catch (cause) {
       if (runtimeId !== undefined) failures.failed(backing, runtimeId, cause);
       throw cause;
@@ -1445,23 +1712,33 @@ export class FleetLifecycle {
     for (const { backing, runtimeId } of this.usage.open())
       failures.endsAt(backing, runtimeId, at);
   }
-  private async saveBeforeEnforcementStop(
+  /** The save itself ends 30s after it stops moving; this is its outer bound. */
+  private async saveForForcedStop(
     backing: HostedBacking,
     runtimeId: string | undefined,
+    withinMs: number,
   ): Promise<{ saved: true } | { saved: false; cause: unknown }> {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = { passed: false };
     try {
       await Promise.race([
-        this.saveWorkspace(backing, runtimeId),
+        // The first copy may be hours old by its end; the second takes the rest.
+        saveTwice(
+          () => this.saveWorkspace(backing, runtimeId),
+          () => {
+            if (bound.passed) throw new PlannedStopExpiredError();
+          },
+        ),
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => {
+            bound.passed = true;
             reject(
               new DOMException(
-                "Computer enforcement save timed out after 10000 ms",
+                "Computer enforcement save did not end in time",
                 "TimeoutError",
               ),
             );
-          }, 10_000);
+          }, withinMs);
         }),
       ]);
       return { saved: true };
@@ -1517,10 +1794,7 @@ export class FleetLifecycle {
     save: RuntimeSave,
   ): Promise<void> {
     // Never connect/sync a sleeping runtime merely to stop it again.
-    const running =
-      backing.kind === "on-box-vm"
-        ? (await this.ports.backend.onBoxVmHost(backing.hostId).state()).running
-        : this.ports.backend.state.container?.running === true;
+    const running = await this.runtimeUp(backing);
     let saved = false;
     let stoppingRuntimeId: string | undefined;
     if (running) {
@@ -1533,7 +1807,15 @@ export class FleetLifecycle {
       stoppingRuntimeId = runtimeId;
       if (save === "none") {
         // The files are about to be deleted with the Computer.
-      } else if (save !== "best-effort") {
+      } else if (save !== "required" && "tried" in save) {
+        saved = save.tried.saved;
+        if (!save.tried.saved)
+          this.diagnostic(
+            "computer_enforcement_save_lost",
+            reason,
+            save.tried.cause,
+          );
+      } else {
         const owner = save === "required" ? undefined : save;
         try {
           await this.saveWorkspace(backing, runtimeId, {
@@ -1545,15 +1827,6 @@ export class FleetLifecycle {
         }
         if (owner !== undefined)
           await this.requireOwnerAnswer(backing, runtimeId, owner.request);
-      } else {
-        const result = await this.saveBeforeEnforcementStop(backing, runtimeId);
-        saved = result.saved;
-        if (!result.saved)
-          this.diagnostic(
-            "computer_enforcement_save_lost",
-            reason,
-            result.cause,
-          );
       }
     }
     const recovery = new RuntimeRecovery(this.ports.storage);

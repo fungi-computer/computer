@@ -35,7 +35,7 @@ function causeOf(cause: unknown): SaveFailureCause {
 
 const whatHelps = {
   disk: "This Computer could not store some of them; its disk may be full. Delete files you don't need there, or copy out what you need.",
-  slow: "There was more to save than fits in the time one save has. Delete files you don't need there, or copy out what you need.",
+  slow: "Saving stopped moving before it finished. It keeps trying; copy out what you can't wait for.",
   copy: "Fungi could not copy them off this Computer. It keeps trying; copy out what you can't wait for.",
 } satisfies Record<SaveFailureCause, string>;
 
@@ -136,7 +136,7 @@ export class SaveFailures {
     const ends =
       row.ends_at === null
         ? ""
-        : ` Your Team has no credit, or this Computer's use could not be charged: it ends on ${time(row.ends_at)}, and files not saved by then are lost.`;
+        : ` Your Team has no credit, or this Computer's use could not be charged: it may end from ${time(row.ends_at)}, and files not saved by then are lost.`;
     return `${lastSavedAt === null ? "Its files have not been saved yet." : `Its files have not been saved since ${time(lastSavedAt)}.`} ${whatHelps[row.cause]}${ends}`;
   }
 }

@@ -25,6 +25,51 @@ export function reportCatchFailure(
   );
 }
 
+/** A long restore says where it is this often. */
+const restoreLineEveryMs = 30_000;
+
+/**
+ * How filling a Computer from its saved files goes: ids, sizes and durations,
+ * never a path, a name or content.
+ */
+export class RestoreLog {
+  readonly #written = new Map<string, number>();
+
+  constructor(private readonly whose: () => ComputerLogIds) {}
+
+  restored({
+    backend,
+    phase,
+    doneBytes,
+    totalBytes,
+    elapsedMs,
+  }: Readonly<{
+    backend: string;
+    phase: "started" | "progress" | "finished" | "failed" | "stalled";
+    doneBytes: number;
+    totalBytes: number;
+    elapsedMs: number;
+  }>): void {
+    if (
+      phase === "progress" &&
+      elapsedMs - (this.#written.get(backend) ?? 0) < restoreLineEveryMs
+    )
+      return;
+    this.#written.set(backend, phase === "progress" ? elapsedMs : 0);
+    const failed = phase === "failed" || phase === "stalled";
+    console[failed ? "error" : "log"](
+      JSON.stringify({
+        event: `computer_restore_${phase}`,
+        level: failed ? "error" : "info",
+        ...this.whose(),
+        doneBytes,
+        totalBytes,
+        elapsedMs,
+      }),
+    );
+  }
+}
+
 /**
  * What a pull left unsaved, so that a loss can be traced to its Computer: ids
  * and counts, never a file's name. Every pull reports the whole list again, so

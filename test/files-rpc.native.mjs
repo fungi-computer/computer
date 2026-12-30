@@ -249,6 +249,22 @@ try {
   console.log(
     "PASS an exclusive writeFile creates once and never replaces what is there, in the Workspace or a running container",
   );
+  const stuck = await (
+    await globalThis.fetch(`${worker.baseUrl}/stuck`)
+  ).json();
+  assert.deepEqual(stuck, {
+    given: ["WorkspaceSaveTimedOutError", "written"],
+  });
+  console.log(
+    "PASS a pull that never finishes is given up, names why, and lets the next write through",
+  );
+  const stalled = await (
+    await globalThis.fetch(`${worker.baseUrl}/stalled`)
+  ).json();
+  assert.deepEqual(stalled, { read: 4, write: "written", saved: "first last" });
+  console.log(
+    "PASS an upload that stops arriving does not delay a read of another file",
+  );
 } finally {
   if (worker) await workers.stop(worker);
   await workers.dispose();

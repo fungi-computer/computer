@@ -50,7 +50,7 @@ FROM node:24.20.0-trixie-slim@sha256:a747ad80c8a161b650d79a6da9c422005b91148b18b
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     fuse3 libfuse2t64 ca-certificates curl git procps s6 tini openssh-server \
-    python3 python3-venv gcc libc6-dev gh ripgrep xz-utils \
+    python3 python3-venv gcc libc6-dev gh ripgrep xz-utils poppler-utils \
   && rm -f /etc/ssh/ssh_host_* \
   && rm -rf /var/lib/apt/lists/*
 
