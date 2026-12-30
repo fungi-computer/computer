@@ -1,5 +1,14 @@
 # @fungi.computer/computer
 
+## 0.30.2
+
+### Patch Changes
+
+- Changes since 0.30.1:
+
+  - fix(computer): keep a folder's own edit when both sides change a file at
+    once
+
 ## 0.30.1
 
 ### Patch Changes

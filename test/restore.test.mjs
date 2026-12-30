@@ -19,7 +19,7 @@ const vendor = resolve(root, "forks/cloudflare-computer/vendor");
 const storeBytes = Number(process.env.RESTORE_PROOF_BYTES ?? 32 * 1024 * 1024);
 const fileBytes = 8 * 1024 * 1024;
 const instructions = "Be brief.\n";
-let directory, ComputerDO, Workspace, guestSide;
+let directory, ComputerDO, LocalWorkspaceBackend, Workspace, guestSide;
 
 before(async () => {
   await mkdir(resolve(root, ".botanical"), { recursive: true });
@@ -46,6 +46,7 @@ before(async () => {
     stdin: {
       contents:
         'export { ComputerDO } from "./dist/index.js";\n' +
+        'export { LocalWorkspaceBackend } from "./dist/local-backend.js";\n' +
         'export { Workspace } from "@fungi.computer/cloudflare-computer";\n',
       resolveDir: fileURLToPath(new URL("..", import.meta.url)),
     },
@@ -72,7 +73,9 @@ before(async () => {
       },
     ],
   });
-  ({ ComputerDO, Workspace } = await import(pathToFileURL(output)));
+  ({ ComputerDO, LocalWorkspaceBackend, Workspace } = await import(
+    pathToFileURL(output)
+  ));
 });
 after(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
@@ -86,9 +89,13 @@ const settle = async (turns = 20) => {
 /**
  * A Computer over an empty guest that takes what the test lets through. With
  * `local`, the guest is a member's own machine instead. `applied` delays the
- * guest's answer to a push, as writing what it was given would.
+ * guest's answer to a push, as writing what it was given would. With `wired`,
+ * the Workspace is the one the Computer builds for itself.
  */
-async function emptyGuest(t, { local = false, seed, applied, scan } = {}) {
+async function emptyGuest(
+  t,
+  { local = false, wired = false, seed, applied, scan } = {},
+) {
   const backendId = local ? "local-mac" : "container";
   const {
     Database,
@@ -185,7 +192,7 @@ async function emptyGuest(t, { local = false, seed, applied, scan } = {}) {
       return { status: async () => ({ running: true, runtimeId: "r1" }) };
     }
     workspace() {
-      return workspace;
+      return workspace ?? super.workspace();
     }
     read(path) {
       return this.readFileAfterAcceptance({ path }, () => undefined);
@@ -217,31 +224,29 @@ async function emptyGuest(t, { local = false, seed, applied, scan } = {}) {
   ctx.container = { running: true };
   if (local) computer.localConnections.online = () => true;
   const restores = [];
-  workspace = new Workspace({
-    storage,
-    // Looked up on each call, so that a test's clock is the Workspace's too.
-    now: () => Date.now(),
-    restorable: () => !local,
-    backends: [
-      {
-        id: backendId,
-        type: "container",
-        connect: async () => {
-          await connecting.promise;
-          return {
-            runtimeId: "r1",
-            sync: "remote",
-            rpc: { sync: rpc, shell: {} },
-            close: async () => undefined,
-          };
+  const connect = async () => {
+    await connecting.promise;
+    return {
+      runtimeId: "r1",
+      sync: "remote",
+      rpc: { sync: rpc, shell: {} },
+      close: async () => undefined,
+    };
+  };
+  if (wired) t.mock.method(LocalWorkspaceBackend.prototype, "connect", connect);
+  workspace = wired
+    ? computer.workspace()
+    : new Workspace({
+        storage,
+        // Looked up on each call, so that a test's clock is the Workspace's too.
+        now: () => Date.now(),
+        restorable: () => !local,
+        backends: [{ id: backendId, type: "container", connect }],
+        onRestore: (restore) => {
+          restores.push(restore);
+          computer.onRestore(restore);
         },
-      },
-    ],
-    onRestore: (restore) => {
-      restores.push(restore);
-      computer.onRestore(restore);
-    },
-  });
+      });
   t.after(async () => {
     releaseAll();
     await workspace.close();
@@ -278,6 +283,8 @@ async function emptyGuest(t, { local = false, seed, applied, scan } = {}) {
       new TextDecoder().decode(
         new SQLiteWorkspaceProvider(guest).readFileSync(path),
       ),
+    guestWrite: (path, content) =>
+      new SQLiteWorkspaceProvider(guest).writeFileSync(path, content),
   };
 }
 
@@ -469,6 +476,48 @@ test("a member's own machine is read before a file is created, as before", async
   await refused;
   assert.equal(f.restores.length, 0);
 });
+
+// The same file changed on both sides, the Hub's change not yet sent. An attached
+// folder's round pushes and then pulls; many Hub actions pull with no push.
+for (const [local, where, kept] of [
+  [true, "a member's own machine", "the member's edit"],
+  [false, "a running Computer", "the Hub's write"],
+]) {
+  for (const [window, during] of [
+    ["between a round's push and its pull", true],
+    ["before a pull that has no push", false],
+  ]) {
+    test(`a file changed on both sides of ${where}, ${window}, keeps ${kept}`, async (t) => {
+      let meanwhile;
+      // A member's machine goes through the Computer's own choice of rules.
+      const f = await emptyGuest(t, {
+        local,
+        wired: local,
+        scan: () => meanwhile?.(),
+      });
+      const backend = local ? "local-mac" : "container";
+      f.connect();
+      f.releaseAll();
+      await f.workspace.push(backend);
+      await f.workspace.pull(backend);
+      f.guestWrite(agentFile, "the member's edit");
+      const write = () =>
+        f.workspace.fs.writeFile(agentFile, "the Hub's write");
+      if (during) {
+        await f.workspace.push(backend);
+        // The Hub's write lands while the folder is being asked what changed.
+        meanwhile = write;
+      } else {
+        await write();
+      }
+      await f.workspace.pull(backend);
+      meanwhile = undefined;
+      await f.workspace.push(backend);
+      assert.equal(f.guestText(agentFile), kept);
+      assert.equal(await text(await f.computer.read(agentFile)), kept);
+    });
+  }
+}
 
 const minute = 60_000;
 
