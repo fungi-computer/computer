@@ -5,6 +5,7 @@ import type {
 } from "@fungi.computer/cloudflare-computer";
 import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import { z } from "zod";
+import { pullPendingSchema } from "./pull-pending-schema.js";
 
 const row = z.object({
   backend: z.string(),
@@ -28,9 +29,7 @@ export class PendingPulls {
   constructor(private readonly storage: WatchdogSqliteOwner) {}
 
   private sql() {
-    this.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS computer_pull_pending (backend TEXT PRIMARY KEY, runtime_id TEXT, attempt INTEGER NOT NULL, not_before INTEGER NOT NULL, failed TEXT, restarted INTEGER NOT NULL DEFAULT 0 CHECK (restarted IN (0,1))) STRICT",
-    );
+    this.storage.sql.exec(pullPendingSchema.createComputerPullPending);
     return this.storage.sql;
   }
 

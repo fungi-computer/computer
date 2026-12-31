@@ -1,4 +1,5 @@
 // Run only through leg1.sh guest-boot in an exclusively leased lab instance.
+import { provePublicSources } from "./public-sources-vm-proof.mjs";
 import assert from "node:assert/strict";
 import process from "node:process";
 import { Buffer } from "node:buffer";
@@ -216,220 +217,224 @@ const aliveCommand = (n) =>
   Array.from({ length: n }, (_, i) => i).join(" ") +
   '; do test -n "$(cat /sys/fs/cgroup/fungi-conversations/rooms/$n/cgroup.procs)" || exit 1; done; echo all-live';
 try {
-  const vm = await boot("default");
-  const privacy =
-    "test ! -e /workspace/boot-proof-owner; test ! -e /workspace/boot-proof-owner-private; test ! -e /run/fungi-ssh/host_ed25519; test ! -e /run/fungi-vm/start.sh; if printenv GUEST_VM_PROOF_SECRET >/dev/null; then exit 1; fi; test ! -e /run/fungi-conversation-rooms; awk 'BEGIN { print 7 }'";
-  const running = ["A", "B"].map((name) =>
-    ask(
-      vm,
-      name,
-      "set -eu; printf " +
-        name +
-        " > room-file; sleep 6; id -u; cat room-file; printf '\\n'; " +
-        privacy,
-    ),
-  );
-  await eventually(async () => {
-    try {
-      return (await rootOwner(vm, aliveCommand(2))).trim() === "all-live";
-    } catch {
-      return false;
-    }
-  }, "two rooms did not run simultaneously");
-  await ownerHasNoRoomMounts(vm);
-  const results = await Promise.all(running);
-  assert.match(results[0].stdout, /^(10000|10001)\nA\n7\n$/u);
-  assert.match(results[1].stdout, /^(10000|10001)\nB\n7\n$/u);
-  assert.notEqual(
-    results[0].stdout.split("\n")[0],
-    results[1].stdout.split("\n")[0],
-  );
-  for (const result of results) {
-    assert.equal(result.kind, "result");
-    assert.equal(result.exitCode, 0);
-  }
-  assert.equal((await ask(vm, "A", "cat room-file")).stdout, "A");
-  assert.equal((await ask(vm, "B", "cat room-file")).stdout, "B");
-  await record(
-    "PASS two simultaneous rooms: distinct UIDs and same-path private files; owner saved/home files, config-drive credential file and credential environment inaccessible; awk works.",
-  );
-  const payload =
-    "import time; a=bytearray(96*1024*1024); a[::4096]=b'x'*len(a[::4096]); open('room-payload','wb').write(b'x'*(32*1024*1024)); time.sleep(60)";
-  const pending = [
-    ask(vm, "A", "python3 -c " + JSON.stringify(payload), 2),
-    ask(vm, "B", "python3 -c " + JSON.stringify(payload), 2),
-  ];
-  await eventually(async () => {
-    try {
-      return (await rootOwner(vm, aliveCommand(2))).trim() === "all-live";
-    } catch {
-      return false;
-    }
-  }, "death fixture rooms did not start");
-  await eventually(async () => {
-    const memory = await roomMemory(vm);
-    return Object.values(memory).every(
-      (value) =>
-        Number(value.shmem) >= 33554432 &&
-        Number(value.anon) >= 96 * 1024 * 1024,
-    );
-  }, "both rooms did not reach resident private-memory payloads");
-  await record(
-    "Before SIGKILL room memory (bytes): " +
-      JSON.stringify(await roomMemory(vm)),
-  );
-  await ownerHasNoRoomMounts(vm);
-  const namespaces = (
-    await rootOwner(
-      vm,
-      "set -eu; pid=$(pgrep -f '/opt/fungi/conversation-supervisor.cjs$'); case $pid in ''|*[!0-9]*) exit 1;; esac; test \"$pid\" -gt 1; stat -Lc %i /proc/$pid/ns/mnt /proc/1/ns/mnt",
-    )
-  )
-    .trim()
-    .split("\n");
-  assert.equal(namespaces.length, 2);
-  assert.notEqual(
-    namespaces[0],
-    namespaces[1],
-    "supervisor mounts must not belong to the surviving owner namespace",
-  );
-  const kill =
-    "set -eu; pid=$(pgrep -f '/opt/fungi/conversation-supervisor.cjs$'); case $pid in ''|*[!0-9]*) exit 1;; esac; test \"$pid\" -gt 1; sudo -n kill -KILL \"$pid\"; echo supervisor-ended";
-  await record(
-    "SUDO STEP (inside this leased Default guest, before execution): " + kill,
-  );
-  assert.match(await owner(vm, kill), /supervisor-ended/);
-  for (const result of await Promise.all(pending))
-    assert.deepEqual(result, { kind: "refused", code: "unavailable" });
-  assert.equal((await json(vm, "/guest-room")).code, "unavailable");
-  const cleared =
-    'set -eu; for n in 0 1; do test -z "$(cat /sys/fs/cgroup/fungi-conversations/rooms/$n/cgroup.procs)"; done; printf owner-ok; cat /workspace/boot-proof-owner';
-  await eventually(async () => {
-    try {
-      return (await rootOwner(vm, cleared)) === "owner-okowner-saved";
-    } catch {
-      return false;
-    }
-  }, "room processes survived supervisor death or owner stopped");
-  await record(
-    "PASS supervisor SIGKILL: pending/future unavailable, both room cgroups empty, owner shim-backed bytes and owner RPC still answer. Private mount retention is recorded separately, not called teardown.",
-  );
-  await record(
-    "Immediate post-SIGKILL room memory: " +
-      JSON.stringify(await roomMemory(vm)),
-  );
-  await eventually(
-    async () =>
-      Object.values(await roomMemory(vm)).every(
-        (value) =>
-          Number(value.shmem) === 0 &&
-          Number(value.anon) === 0 &&
-          Number(value.file_mapped) === 0 &&
-          Number(value.file_dirty) === 0 &&
-          Number(value.file_writeback) === 0,
+  if (process.env.PUBLIC_SOURCE_PROOF === "1") {
+    await provePublicSources({ boot, ask, api, rootOwner, record, eventually });
+  } else {
+    const vm = await boot("default");
+    const privacy =
+      "test ! -e /workspace/boot-proof-owner; test ! -e /workspace/boot-proof-owner-private; test ! -e /run/fungi-ssh/host_ed25519; test ! -e /run/fungi-vm/start.sh; if printenv GUEST_VM_PROOF_SECRET >/dev/null; then exit 1; fi; test ! -e /run/fungi-conversation-rooms; awk 'BEGIN { print 7 }'";
+    const running = ["A", "B"].map((name) =>
+      ask(
+        vm,
+        name,
+        "set -eu; printf " +
+          name +
+          " > room-file; sleep 6; id -u; cat room-file; printf '\\n'; " +
+          privacy,
       ),
-    "private room memory survived SIGKILL",
-    10000,
-  );
-  await record(
-    "After SIGKILL room memory (bytes; private anon/shmem, mapped and dirty/writeback bytes must all be zero; clean shared file cache and kernel bookkeeping are reported, not called room payload): " +
-      JSON.stringify(await roomMemory(vm)),
-  );
-  await ownerHasNoRoomMounts(vm);
-  assert.equal(
-    await owner(vm, "cat /workspace/boot-proof-owner"),
-    "owner-saved",
-  );
-  const mountState = await owner(
-    vm,
-    "findmnt -rn -o TARGET | grep '^/run/fungi-conversation-rooms/' || true",
-  );
-  await record(
-    "After supervisor SIGKILL, remaining private room mount count: " +
-      mountState.trim().split("\n").filter(Boolean).length,
-  );
-  await api("/vms/" + vm + "/destroy", {});
-  started.splice(started.indexOf(vm), 1);
-  const hostGroup =
-    "/sys/fs/cgroup/" +
-    vmdInstance(process.env.FUNGI_LAB_INSTANCE).cgroupParent;
-  const hostCap = Number(
-    (await readFile(hostGroup + "/memory.max", "utf8")).trim(),
-  );
-  assert.ok(hostCap > 0 && hostCap <= 12_000_000_000);
-  await record("Observed host VM parent memory.max bytes: " + hostCap);
-  const small = await boot("small");
-  const memoryProgram =
-    "import time; a=bytearray(220*1024*1024); a[::4096]=b'x'*len(a[::4096]); open('/tmp/loaded','wb').write(b'x'*(8*1024*1024)); time.sleep(12); print('loaded')";
-  const loads = Array.from({ length: 4 }, (_, i) =>
-    ask(small, "load-" + i, "python3 -c " + JSON.stringify(memoryProgram)),
-  );
-  await eventually(async () => {
-    try {
-      return (await rootOwner(small, aliveCommand(4))).trim() === "all-live";
-    } catch {
-      return false;
+    );
+    await eventually(async () => {
+      try {
+        return (await rootOwner(vm, aliveCommand(2))).trim() === "all-live";
+      } catch {
+        return false;
+      }
+    }, "two rooms did not run simultaneously");
+    await ownerHasNoRoomMounts(vm);
+    const results = await Promise.all(running);
+    assert.match(results[0].stdout, /^(10000|10001)\nA\n7\n$/u);
+    assert.match(results[1].stdout, /^(10000|10001)\nB\n7\n$/u);
+    assert.notEqual(
+      results[0].stdout.split("\n")[0],
+      results[1].stdout.split("\n")[0],
+    );
+    for (const result of results) {
+      assert.equal(result.kind, "result");
+      assert.equal(result.exitCode, 0);
     }
-  }, "four Small rooms did not become live");
-  await eventually(async () => {
-    try {
-      return (
-        (
-          await rootOwner(
-            small,
-            'for n in 0 1 2 3; do test "$(cat /sys/fs/cgroup/fungi-conversations/rooms/$n/memory.current)" -ge 235929600 || exit 1; done; echo loaded-4',
-          )
-        ).trim() === "loaded-4"
+    assert.equal((await ask(vm, "A", "cat room-file")).stdout, "A");
+    assert.equal((await ask(vm, "B", "cat room-file")).stdout, "B");
+    await record(
+      "PASS two simultaneous rooms: distinct UIDs and same-path private files; owner saved/home files, config-drive credential file and credential environment inaccessible; awk works.",
+    );
+    const payload =
+      "import time; a=bytearray(96*1024*1024); a[::4096]=b'x'*len(a[::4096]); open('room-payload','wb').write(b'x'*(32*1024*1024)); time.sleep(60)";
+    const pending = [
+      ask(vm, "A", "python3 -c " + JSON.stringify(payload), 2),
+      ask(vm, "B", "python3 -c " + JSON.stringify(payload), 2),
+    ];
+    await eventually(async () => {
+      try {
+        return (await rootOwner(vm, aliveCommand(2))).trim() === "all-live";
+      } catch {
+        return false;
+      }
+    }, "death fixture rooms did not start");
+    await eventually(async () => {
+      const memory = await roomMemory(vm);
+      return Object.values(memory).every(
+        (value) =>
+          Number(value.shmem) >= 33554432 &&
+          Number(value.anon) >= 96 * 1024 * 1024,
       );
-    } catch {
-      return false;
+    }, "both rooms did not reach resident private-memory payloads");
+    await record(
+      "Before SIGKILL room memory (bytes): " +
+        JSON.stringify(await roomMemory(vm)),
+    );
+    await ownerHasNoRoomMounts(vm);
+    const namespaces = (
+      await rootOwner(
+        vm,
+        "set -eu; pid=$(pgrep -f '/opt/fungi/conversation-supervisor.cjs$'); case $pid in ''|*[!0-9]*) exit 1;; esac; test \"$pid\" -gt 1; stat -Lc %i /proc/$pid/ns/mnt /proc/1/ns/mnt",
+      )
+    )
+      .trim()
+      .split("\n");
+    assert.equal(namespaces.length, 2);
+    assert.notEqual(
+      namespaces[0],
+      namespaces[1],
+      "supervisor mounts must not belong to the surviving owner namespace",
+    );
+    const kill =
+      "set -eu; pid=$(pgrep -f '/opt/fungi/conversation-supervisor.cjs$'); case $pid in ''|*[!0-9]*) exit 1;; esac; test \"$pid\" -gt 1; sudo -n kill -KILL \"$pid\"; echo supervisor-ended";
+    await record(
+      "SUDO STEP (inside this leased Default guest, before execution): " + kill,
+    );
+    assert.match(await owner(vm, kill), /supervisor-ended/);
+    for (const result of await Promise.all(pending))
+      assert.deepEqual(result, { kind: "refused", code: "unavailable" });
+    assert.equal((await json(vm, "/guest-room")).code, "unavailable");
+    const cleared =
+      'set -eu; for n in 0 1; do test -z "$(cat /sys/fs/cgroup/fungi-conversations/rooms/$n/cgroup.procs)"; done; printf owner-ok; cat /workspace/boot-proof-owner';
+    await eventually(async () => {
+      try {
+        return (await rootOwner(vm, cleared)) === "owner-okowner-saved";
+      } catch {
+        return false;
+      }
+    }, "room processes survived supervisor death or owner stopped");
+    await record(
+      "PASS supervisor SIGKILL: pending/future unavailable, both room cgroups empty, owner shim-backed bytes and owner RPC still answer. Private mount retention is recorded separately, not called teardown.",
+    );
+    await record(
+      "Immediate post-SIGKILL room memory: " +
+        JSON.stringify(await roomMemory(vm)),
+    );
+    await eventually(
+      async () =>
+        Object.values(await roomMemory(vm)).every(
+          (value) =>
+            Number(value.shmem) === 0 &&
+            Number(value.anon) === 0 &&
+            Number(value.file_mapped) === 0 &&
+            Number(value.file_dirty) === 0 &&
+            Number(value.file_writeback) === 0,
+        ),
+      "private room memory survived SIGKILL",
+      10000,
+    );
+    await record(
+      "After SIGKILL room memory (bytes; private anon/shmem, mapped and dirty/writeback bytes must all be zero; clean shared file cache and kernel bookkeeping are reported, not called room payload): " +
+        JSON.stringify(await roomMemory(vm)),
+    );
+    await ownerHasNoRoomMounts(vm);
+    assert.equal(
+      await owner(vm, "cat /workspace/boot-proof-owner"),
+      "owner-saved",
+    );
+    const mountState = await owner(
+      vm,
+      "findmnt -rn -o TARGET | grep '^/run/fungi-conversation-rooms/' || true",
+    );
+    await record(
+      "After supervisor SIGKILL, remaining private room mount count: " +
+        mountState.trim().split("\n").filter(Boolean).length,
+    );
+    await api("/vms/" + vm + "/destroy", {});
+    started.splice(started.indexOf(vm), 1);
+    const hostGroup =
+      "/sys/fs/cgroup/" +
+      vmdInstance(process.env.FUNGI_LAB_INSTANCE).cgroupParent;
+    const hostCap = Number(
+      (await readFile(hostGroup + "/memory.max", "utf8")).trim(),
+    );
+    assert.ok(hostCap > 0 && hostCap <= 12_000_000_000);
+    await record("Observed host VM parent memory.max bytes: " + hostCap);
+    const small = await boot("small");
+    const memoryProgram =
+      "import time; a=bytearray(220*1024*1024); a[::4096]=b'x'*len(a[::4096]); open('/tmp/loaded','wb').write(b'x'*(8*1024*1024)); time.sleep(12); print('loaded')";
+    const loads = Array.from({ length: 4 }, (_, i) =>
+      ask(small, "load-" + i, "python3 -c " + JSON.stringify(memoryProgram)),
+    );
+    await eventually(async () => {
+      try {
+        return (await rootOwner(small, aliveCommand(4))).trim() === "all-live";
+      } catch {
+        return false;
+      }
+    }, "four Small rooms did not become live");
+    await eventually(async () => {
+      try {
+        return (
+          (
+            await rootOwner(
+              small,
+              'for n in 0 1 2 3; do test "$(cat /sys/fs/cgroup/fungi-conversations/rooms/$n/memory.current)" -ge 235929600 || exit 1; done; echo loaded-4',
+            )
+          ).trim() === "loaded-4"
+        );
+      } catch {
+        return false;
+      }
+    }, "four rooms did not reach the stated resident load");
+    const memory = await rootOwner(
+      small,
+      "set -eu; for d in /sys/fs/cgroup/fungi-conversations /sys/fs/cgroup/fungi-conversations/rooms/0 /sys/fs/cgroup/fungi-conversations/rooms/1 /sys/fs/cgroup/fungi-conversations/rooms/2 /sys/fs/cgroup/fungi-conversations/rooms/3; do echo $d; cat $d/memory.current $d/memory.max $d/memory.events; done; grep -E '^Mem(Total|Available):' /proc/meminfo; if test -r /proc/pressure/memory; then cat /proc/pressure/memory; else echo PSI-unavailable-in-pinned-kernel; fi",
+    );
+    assert.deepEqual(await ask(small, "fifth", "true"), {
+      kind: "refused",
+      code: "limit",
+    });
+    for (const result of await Promise.all(loads)) {
+      assert.equal(result.kind, "result");
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.stdout, "loaded\n");
     }
-  }, "four rooms did not reach the stated resident load");
-  const memory = await rootOwner(
-    small,
-    "set -eu; for d in /sys/fs/cgroup/fungi-conversations /sys/fs/cgroup/fungi-conversations/rooms/0 /sys/fs/cgroup/fungi-conversations/rooms/1 /sys/fs/cgroup/fungi-conversations/rooms/2 /sys/fs/cgroup/fungi-conversations/rooms/3; do echo $d; cat $d/memory.current $d/memory.max $d/memory.events; done; grep -E '^Mem(Total|Available):' /proc/meminfo; if test -r /proc/pressure/memory; then cat /proc/pressure/memory; else echo PSI-unavailable-in-pinned-kernel; fi",
-  );
-  assert.deepEqual(await ask(small, "fifth", "true"), {
-    kind: "refused",
-    code: "limit",
-  });
-  for (const result of await Promise.all(loads)) {
-    assert.equal(result.kind, "result");
-    assert.equal(result.exitCode, 0);
-    assert.equal(result.stdout, "loaded\n");
+    await record(
+      "Small measured admission: 4 concurrent loaded rooms (220 MiB touched anonymous + 8 MiB tmpfs each); fifth refused limit. No quota was raised. This is the enforced safe-room count, not a physical-OOM count beyond policy.\n" +
+        memory,
+    );
+    assert.equal(
+      (await json(small, "/guest-room")).capability,
+      "conversation-user-v1",
+    );
+    await record(
+      "Observed host VM parent memory.peak bytes: " +
+        (await readFile(hostGroup + "/memory.peak", "utf8")).trim(),
+    );
+    await api("/vms/" + small + "/destroy", {});
+    started.splice(started.indexOf(small), 1);
+    assert.equal((await api("/vms")).filter((v) => v.running).length, 0);
+    await record(
+      "PASS both proof VMs destroyed through signed host API; no running VM in this leased vmd. Harness cleanup still required.",
+    );
+    assert.equal(
+      mountState.trim(),
+      "",
+      "supervisor SIGKILL left private room tmpfs mounts in the owner's namespace",
+    );
+    globalThis.console.log(
+      JSON.stringify({
+        proof: "guest-boot",
+        verdict: "pass",
+        smallRooms: 4,
+        scope:
+          "real VM startup, room isolation, private mount and memory reclamation on supervisor SIGKILL",
+      }),
+    );
   }
-  await record(
-    "Small measured admission: 4 concurrent loaded rooms (220 MiB touched anonymous + 8 MiB tmpfs each); fifth refused limit. No quota was raised. This is the enforced safe-room count, not a physical-OOM count beyond policy.\n" +
-      memory,
-  );
-  assert.equal(
-    (await json(small, "/guest-room")).capability,
-    "conversation-user-v1",
-  );
-  await record(
-    "Observed host VM parent memory.peak bytes: " +
-      (await readFile(hostGroup + "/memory.peak", "utf8")).trim(),
-  );
-  await api("/vms/" + small + "/destroy", {});
-  started.splice(started.indexOf(small), 1);
-  assert.equal((await api("/vms")).filter((v) => v.running).length, 0);
-  await record(
-    "PASS both proof VMs destroyed through signed host API; no running VM in this leased vmd. Harness cleanup still required.",
-  );
-  assert.equal(
-    mountState.trim(),
-    "",
-    "supervisor SIGKILL left private room tmpfs mounts in the owner's namespace",
-  );
-  globalThis.console.log(
-    JSON.stringify({
-      proof: "guest-boot",
-      verdict: "pass",
-      smallRooms: 4,
-      scope:
-        "real VM startup, room isolation, private mount and memory reclamation on supervisor SIGKILL",
-    }),
-  );
 } finally {
   for (const id of started) await api("/vms/" + id + "/destroy", {});
   await writeFile(

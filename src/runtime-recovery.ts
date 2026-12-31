@@ -14,6 +14,7 @@ import type { WatchdogSqliteOwner } from "@fungi.computer/watchdog";
 import { z } from "zod";
 import { PendingPulls } from "./pull-pending.js";
 import { SaveFailures } from "./save-failure.js";
+import { runtimeRecoverySchema } from "./runtime-recovery-schema.js";
 
 const runtimeRecoveryRow = z.object({
   runtime_id: z.string(),
@@ -40,9 +41,7 @@ export class RuntimeRecovery {
   constructor(private readonly storage: WatchdogSqliteOwner) {}
 
   private current(id: string) {
-    this.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS computer_runtime_recovery (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, safe_stop INTEGER NOT NULL CHECK (safe_stop IN (0,1)), reason TEXT, saved_runtime_id TEXT, stop_reason TEXT) STRICT",
-    );
+    this.storage.sql.exec(runtimeRecoverySchema.createComputerRuntimeRecovery);
     const row = this.storage.sql
       .exec(
         "SELECT runtime_id,safe_stop,reason,saved_runtime_id,stop_reason FROM computer_runtime_recovery WHERE backing=?",
@@ -53,44 +52,32 @@ export class RuntimeRecovery {
   }
 
   private saves() {
-    this.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS computer_runtime_saves (backing TEXT PRIMARY KEY, saved_at INTEGER, restart_refused TEXT) STRICT",
-    );
+    this.storage.sql.exec(runtimeRecoverySchema.createComputerRuntimeSaves);
     return this.storage.sql;
   }
 
   private unsaved() {
-    this.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS computer_unsaved_files (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, files TEXT NOT NULL, rest_saved INTEGER NOT NULL DEFAULT 0 CHECK (rest_saved IN (0,1))) STRICT",
-    );
+    this.storage.sql.exec(runtimeRecoverySchema.createComputerUnsavedFiles);
     return this.storage.sql;
   }
 
   private unplaced() {
-    this.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS computer_unplaced_files (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, files TEXT NOT NULL) STRICT",
-    );
+    this.storage.sql.exec(runtimeRecoverySchema.createComputerUnplacedFiles);
     return this.storage.sql;
   }
 
   private lossRefusals() {
-    this.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS computer_loss_refusals (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, confirmation TEXT NOT NULL, repeated INTEGER NOT NULL CHECK (repeated IN (0,1))) STRICT",
-    );
+    this.storage.sql.exec(runtimeRecoverySchema.createComputerLossRefusals);
     return this.storage.sql;
   }
 
   private trustEndings() {
-    this.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS computer_trust_ending (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, ends_at INTEGER NOT NULL) STRICT",
-    );
+    this.storage.sql.exec(runtimeRecoverySchema.createComputerTrustEnding);
     return this.storage.sql;
   }
 
   private unansweredStops() {
-    this.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS computer_unanswered_stops (backing TEXT PRIMARY KEY, runtime_id TEXT NOT NULL) STRICT",
-    );
+    this.storage.sql.exec(runtimeRecoverySchema.createComputerUnansweredStops);
     return this.storage.sql;
   }
 

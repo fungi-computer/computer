@@ -1,5 +1,24 @@
 # @fungi.computer/computer
 
+## 0.32.0
+
+### Minor Changes
+
+- Changes since 0.31.0:
+
+  - fix(computer): keep optional public data off release and start gates
+  - feat(computer): deliver bounded read-only public sources
+  - fix(hub): restore granted Git in ordinary Agent commands
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.64.0
+  - @fungi.computer/cordyceps@0.6.1
+  - @fungi.computer/knapsack@0.7.2
+  - @fungi.computer/computer-contract@0.8.1
+
 ## 0.31.0
 
 ### Minor Changes

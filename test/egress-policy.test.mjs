@@ -301,6 +301,63 @@ test("the owner receives the request without the reference, the body bounded", a
   assert.equal(vaultRefusalStatus("invalid_response"), 502);
 });
 
+test("Vault references and host credentials share exactly the same invocation lifecycle", async () => {
+  const opened = [];
+  const renewed = [];
+  const closed = [];
+  const vault = {
+    open: (invocation, context) => {
+      opened.push(["vault", invocation, context]);
+      return Promise.resolve({ env: { REFERENCE: "reference" } });
+    },
+    renew: (invocation, context) => {
+      renewed.push(["vault", invocation, context]);
+      return Promise.resolve();
+    },
+    close: (invocation, context, reason) => {
+      closed.push(["vault", invocation, context, reason]);
+      return Promise.resolve();
+    },
+  };
+  const host = {
+    open: (invocation, context) => {
+      opened.push(["host", invocation, context]);
+      return Promise.resolve({
+        env: { GIT: "credential" },
+        stdin: "command-local",
+      });
+    },
+    renew: (invocation, context) => {
+      renewed.push(["host", invocation, context]);
+      return Promise.resolve();
+    },
+    close: (invocation, context, reason) => {
+      closed.push(["host", invocation, context, reason]);
+      return Promise.resolve();
+    },
+  };
+  const hooks = withVaultExecution(vault, host);
+  const invocation = { id: "ordinary:1", kind: "exec" };
+  const holder = { owner: "team_a", subject: { kind: "agent", id: "ag_1" } };
+  const hostContext = { agentCommandGit: { agentId: "ag_1" } };
+  const context = vaultExecutionContext(holder, hostContext);
+  assert.deepEqual(await hooks.open(invocation, context), {
+    env: { REFERENCE: "reference", GIT: "credential" },
+    stdin: "command-local",
+  });
+  assert.deepEqual(opened, [
+    ["vault", invocation, vaultExecutionContext(holder)],
+    ["host", invocation, hostContext],
+  ]);
+  await hooks.renew(invocation, context);
+  await hooks.close(invocation, context, "native_exit");
+  assert.deepEqual(renewed, opened);
+  assert.deepEqual(closed, [
+    ["host", invocation, hostContext, "native_exit"],
+    ["vault", invocation, vaultExecutionContext(holder), "native_exit"],
+  ]);
+});
+
 test("a reference names its owner, Agent, secret and command, and ends with it", async () => {
   const database = new DatabaseSync(":memory:");
   try {

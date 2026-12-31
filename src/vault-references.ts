@@ -53,12 +53,18 @@ const vaultHolderSchema = z.strictObject({
 export type VaultHolder = z.output<typeof vaultHolderSchema>;
 const vaultExecutionContextSchema = z.strictObject({
   vault: vaultHolderSchema,
+  host: computerValueSchema.optional(),
 });
 
 /** The durable, secret-free context of one command that may hold references. */
-export function vaultExecutionContext(holder: VaultHolder): ComputerValue {
+export function vaultExecutionContext(
+  holder: VaultHolder,
+  host?: ComputerValue,
+): ComputerValue {
   return computerValueSchema.parse(
-    vaultExecutionContextSchema.parse({ vault: holder }),
+    vaultExecutionContextSchema.parse(
+      host === undefined ? { vault: holder } : { vault: holder, host },
+    ),
   );
 }
 
@@ -273,12 +279,47 @@ export function withVaultExecution(
   vault: ComputerExecutionHostHooks,
   host: ComputerExecutionHostHooks,
 ): ComputerExecutionHostHooks {
-  const pick = (context: ComputerValue) =>
-    isVaultExecutionContext(context) ? vault : host;
   return {
-    open: (invocation, context) => pick(context).open(invocation, context),
-    renew: (invocation, context) => pick(context).renew(invocation, context),
-    close: (invocation, context, reason) =>
-      pick(context).close(invocation, context, reason),
+    async open(invocation, context) {
+      const parsed = vaultExecutionContextSchema.safeParse(context);
+      if (!parsed.success) return await host.open(invocation, context);
+      const references = await vault.open(
+        invocation,
+        vaultExecutionContext(parsed.data.vault),
+      );
+      if (parsed.data.host === undefined) return references;
+      const supplied = await host.open(invocation, parsed.data.host);
+      return {
+        ...supplied,
+        env: { ...references.env, ...supplied.env },
+      };
+    },
+    async renew(invocation, context) {
+      const parsed = vaultExecutionContextSchema.safeParse(context);
+      if (!parsed.success) {
+        await host.renew(invocation, context);
+        return;
+      }
+      await vault.renew(invocation, vaultExecutionContext(parsed.data.vault));
+      if (parsed.data.host !== undefined)
+        await host.renew(invocation, parsed.data.host);
+    },
+    async close(invocation, context, reason) {
+      const parsed = vaultExecutionContextSchema.safeParse(context);
+      if (!parsed.success) {
+        await host.close(invocation, context, reason);
+        return;
+      }
+      try {
+        if (parsed.data.host !== undefined)
+          await host.close(invocation, parsed.data.host, reason);
+      } finally {
+        await vault.close(
+          invocation,
+          vaultExecutionContext(parsed.data.vault),
+          reason,
+        );
+      }
+    },
   };
 }
