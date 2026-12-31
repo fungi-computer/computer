@@ -100,7 +100,9 @@ test("gives back a file's memory as it is read, whatever the write does next", a
   assert.equal(isolate.held, 0);
 });
 
-test("drops a queued upload of a frozen Computer for another Computer's file", async () => {
+test("drops a queued upload of a frozen Computer for another Computer's file", async (t) => {
+  // Victim selection compares bytes per elapsed time, not just file size.
+  t.mock.method(Date, "now", () => 1_000);
   const isolate = isolateOf(16);
   const rules = { ...limits, heldBytes: 16 };
   const frozen = createUploadReceipts(rules, isolate);
