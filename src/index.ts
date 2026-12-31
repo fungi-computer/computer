@@ -2811,7 +2811,15 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     accept: () => void,
     maximumBytes = maximumFileBytes,
     signal?: AbortSignal,
-  ) {
+  ): Promise<{
+    offset: number;
+    total: number;
+    length: number;
+    savedCopy: boolean;
+    version?: string;
+    current?: true;
+    body: ReadableStream<Uint8Array>;
+  }> {
     const read = publicationReadBytesInputSchema.parse(input);
     const { path, byteOffset = 0, byteLength, requireCurrent } = read;
     signal?.throwIfAborted();
@@ -2881,6 +2889,7 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         offset: byteOffset,
         total: stat.size,
         length,
+        version: `${String(stat.inode)}:${String(stat.size)}:${String(stat.mtime)}`,
         /** The runtime could not be asked, so it may hold newer bytes. */
         savedCopy: unknown !== null,
         ...(requireCurrent === true && { current: true as const }),
@@ -3939,6 +3948,20 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     run: () => Promise<Response>,
   ): Promise<Response> {
     return run();
+  }
+
+  /** Private authenticated daemon door, exactly once; never Workspace exec. */
+  protected guestRoomFetch(
+    request: Request,
+    runningOnly = false,
+  ): Promise<Response> {
+    const hosted = this.requireHostedRoute();
+    const fetch = () =>
+      this.hostedContainerHost(hosted.backing).port(8080).fetch(request);
+    // Probes and cleanup carry no start grant: never enter Fleet.run's cold-start path.
+    return runningOnly
+      ? fetch()
+      : this.withHostedResponse(hosted.backing, fetch);
   }
 
   /** The terminal's upgrade: a person is attached for as long as it stays open. */

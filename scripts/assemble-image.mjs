@@ -11,6 +11,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
 import console from "node:console";
+import { execFileSync } from "node:child_process";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(here, "../../..");
@@ -33,6 +34,21 @@ export async function assembleComputerImage() {
   if (!sourceStat.isFile())
     throw new Error(`Computer image assembly input is not a file: ${from}`);
   await copyFile(from, to);
+  // The maintained pinned native owner exports self-contained Linux binaries,
+  // all filters and their provenance. Computer images already target x64.
+  execFileSync(
+    process.execPath,
+    [
+      fileURLToPath(
+        import.meta.resolve("@fungi.computer/cordyceps/native/bwrap/build.mjs"),
+      ),
+      "--target",
+      "linux-x64",
+      "--out",
+      resolve(repositoryRoot, "packages/computer/dist/bwrap"),
+    ],
+    { stdio: "inherit" },
+  );
   console.error(`computer image assembly: copied ${from} -> ${to}`);
 }
 

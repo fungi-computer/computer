@@ -22,3 +22,21 @@ await cp(
   fileURLToPath(new URL("../dist/apply-patch/", import.meta.url)),
   { recursive: true },
 );
+
+// Bundle the private privileged owner separately; it never enters computerd.
+const { build } = await import("esbuild");
+for (const name of ["conversation-supervisor", "conversation-wall-proof"]) {
+  const entry = name === "conversation-supervisor" ? name + "-entry" : name;
+  await build({
+    entryPoints: [
+      fileURLToPath(new URL("../container/" + entry + ".mjs", import.meta.url)),
+    ],
+    outfile: fileURLToPath(
+      new URL("../dist/" + name + ".cjs", import.meta.url),
+    ),
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "node24",
+  });
+}

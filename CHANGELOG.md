@@ -1,5 +1,34 @@
 # @fungi.computer/computer
 
+## 0.31.0
+
+### Minor Changes
+
+- Changes since 0.30.7:
+
+  - fix(computer): report guest failures through typed outcomes
+  - fix(computer): scope room mounts to their root supervisor
+  - fix(inkcap): stream saved-file downloads through the browser
+  - fix(computer): fence queued cleanup from a reused room slot
+  - fix(computer): keep guest rooms in memory and isolate failures
+  - feat(computer): start the guest supervisor through real init
+  - fix(computer): make the packaged wall probe traversable
+  - feat(guest-room): checkpoint transport and lifecycle adapters
+  - fix(computer): bound and recover root conversation records
+  - fix(computer): contain denied and failed command starts
+  - fix(computer): stack namespace walls and deny shared keys
+  - feat(computer): checkpoint the red root supervisor
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.63.0
+  - @fungi.computer/computer-contract@0.8.0
+  - @fungi.computer/cordyceps@0.6.0
+  - @fungi.computer/knapsack@0.7.1
+
 ## 0.30.7
 
 ### Patch Changes

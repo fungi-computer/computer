@@ -34,6 +34,16 @@ RUN toolchain="$(node --input-type=module --eval "import { codexPatchPin } from 
 COPY dist/apply-patch/ /source/
 RUN node /source/compile.mjs --out /out --scratch /scratch
 
+# Guest-only socket/key wall and fixed unprivileged syscall probe.
+FROM terminal AS guest-room-native
+RUN apt-get update && apt-get install -y --no-install-recommends libseccomp-dev \
+  && rm -rf /var/lib/apt/lists/*
+COPY container/guest-no-sockets.cc container/guest-room-probe.cc /source/
+RUN mkdir /guest-out \
+  && g++ -O2 -Wall -Wextra -Werror /source/guest-no-sockets.cc -lseccomp -o /tmp/guest-filter \
+  && /tmp/guest-filter /guest-out/guest-no-sockets.bpf \
+  && g++ -O2 -Wall -Wextra -Werror /source/guest-room-probe.cc -o /guest-out/fungi-room-proof
+
 # Only uv ships by default; fungi-tools installs optional pinned tools at first use.
 FROM node:24.20.0-trixie-slim@sha256:a747ad80c8a161b650d79a6da9c422005b91148b18b8d2c669eb5a0b7c07e600 AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
@@ -50,7 +60,7 @@ FROM node:24.20.0-trixie-slim@sha256:a747ad80c8a161b650d79a6da9c422005b91148b18b
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     fuse3 libfuse2t64 ca-certificates curl git procps s6 tini openssh-server \
-    python3 python3-venv gcc libc6-dev gh ripgrep xz-utils poppler-utils \
+    python3 python3-venv gcc libc6-dev gh ripgrep xz-utils poppler-utils util-linux \
   && rm -f /etc/ssh/ssh_host_* \
   && rm -rf /var/lib/apt/lists/*
 
@@ -66,6 +76,18 @@ RUN npm install --global --no-fund --no-audit pnpm@11.24.0 \
 # (scripts/assemble-image.mjs, also run by prepack) copies Oyster's App
 # candidate builder into dist/ before this Dockerfile is built.
 COPY dist/computerd.cjs dist/team-candidate-builder.mjs /opt/fungi/
+COPY dist/conversation-supervisor.cjs dist/conversation-wall-proof.cjs /opt/fungi/
+COPY --chmod=755 dist/bwrap/fungi-bwrap /opt/fungi/
+COPY --chmod=644 dist/bwrap/fungi-seccomp-workspace.bpf dist/bwrap/fungi-seccomp-namespaces.bpf /opt/fungi/
+COPY dist/bwrap/bwrap-build.json dist/bwrap/LICENSE.bubblewrap dist/bwrap/LICENSE.libcap dist/bwrap/LICENSE.sandbox-runtime /opt/fungi/guest-notices/
+COPY --from=guest-room-native /guest-out/guest-no-sockets.bpf /opt/fungi/
+COPY --from=guest-room-native --chmod=755 /guest-out/fungi-room-proof /usr/local/bin/
+COPY --chmod=644 container/guest-startup-proof.py /usr/local/lib/fungi/
+# COPY --chmod on a single file can leave its new parent non-traversable.
+# Keep this root-owned system probe readable inside the read-only /usr mount.
+RUN mkdir -p /srv/fungi-public \
+  && chmod 0755 /srv /srv/fungi-public /usr/local/lib/fungi
+
 COPY --from=apply-patch --chmod=755 /out/fungi-apply-patch /opt/fungi/fungi-apply-patch
 COPY --from=apply-patch /out/build.json /opt/fungi/fungi-apply-patch.notices.json
 COPY dist/apply-patch/LICENSE.codex /opt/fungi/fungi-apply-patch.LICENSE

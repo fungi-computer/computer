@@ -51,6 +51,74 @@ const daemon = spawn(process.execPath, [computerd], {
     COMPUTER_RUNTIME_PRIVILEGE_MODULE: runtimePrivilegeModule,
   },
 });
+// Start the privileged child BEFORE our permanent runtime UID/capability drop.
+// The two inherited IPC channels are the only relay; neither channel reaches
+// Terminal, Runner, services or any conversation command.
+// Give the existing root child its own private mount namespace before Node
+// starts threads. unshare execs in place: the one child and inherited IPC stay
+// the same. Even SIGKILL then releases room tmpfs mounts with that namespace,
+// rather than pinning visitor files in the surviving owner's namespace.
+const conversations = spawn(
+  "/usr/bin/unshare",
+  [
+    "--mount",
+    "--propagation",
+    "private",
+    "--",
+    process.execPath,
+    "/opt/fungi/conversation-supervisor.cjs",
+  ],
+  {
+    stdio: ["ignore", "inherit", "inherit", "ipc"],
+  },
+);
+let doorActive = false;
+let doorClosed = false;
+let doorReady;
+const doorStartup = setTimeout(closeConversationDoor, 90_000).unref();
+function tellDaemon(message) {
+  if (daemon.connected)
+    daemon.send(message, (error) => {
+      if (error) closeConversationDoor();
+    });
+}
+function closeConversationDoor() {
+  if (doorClosed) return;
+  doorClosed = true;
+  clearTimeout(doorStartup);
+  doorReady = undefined;
+  if (doorActive) tellDaemon({ type: "conversation-door-unsupported" });
+  // IPC EOF asks the still-root child to clean its rooms. Signalling that root
+  // child after our UID drop would fail; there is no sudo or owner-tool path.
+  if (conversations.connected) conversations.disconnect();
+}
+conversations.on("message", (message) => {
+  if (doorClosed) return;
+  if (message?.type === "conversation-door-unsupported") {
+    closeConversationDoor();
+    return;
+  }
+  if (message?.type === "conversation-door-ready") {
+    clearTimeout(doorStartup);
+    doorReady = message;
+  }
+  // The root child is the producer. The daemon owns schema decoding of its
+  // ready/results; init owns only lifetime and routing, not another protocol.
+  if (doorActive) tellDaemon(message);
+});
+for (const event of ["exit", "error", "disconnect"])
+  conversations.once(event, closeConversationDoor);
+daemon.on("message", (message) => {
+  if (message?.type !== "conversation-door-request" || doorClosed) return;
+  if (conversations.connected)
+    conversations.send(message, (error) => {
+      if (error) closeConversationDoor();
+    });
+  else closeConversationDoor();
+});
+for (const event of ["exit", "error", "disconnect"])
+  daemon.once(event, closeConversationDoor);
+
 let stopping = false;
 const maximumRuntimeMs = boundedRuntimeMs(process.env.COMPUTER_MAX_RUNTIME_MS);
 // Without a limit there is no timer: setTimeout(Infinity) would fire at once.
@@ -58,6 +126,7 @@ if (Number.isFinite(maximumRuntimeMs))
   setTimeout(() => {
     log("runtime deadline reached", { maximumRuntimeMs });
     stopping = true;
+    closeConversationDoor();
     services?.kill("SIGTERM");
     terminal?.kill("SIGTERM");
     daemon.kill("SIGTERM");
@@ -97,7 +166,11 @@ try {
         reject(new Error("Unexpected Computer mount result"));
         return;
       }
-      daemon.disconnect();
+      // This retained mount-phase acknowledgement also proves the daemon has
+      // installed its IPC listener. Deliver any already-proved ready frame now.
+      doorActive = true;
+      if (doorClosed) tellDaemon({ type: "conversation-door-unsupported" });
+      else if (doorReady !== undefined) tellDaemon(doorReady);
       resolve();
     });
   });
@@ -159,6 +232,7 @@ try {
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => {
     stopping = true;
+    closeConversationDoor();
     services?.kill("SIGTERM");
     terminal?.kill("SIGTERM");
     daemon.kill(signal);
