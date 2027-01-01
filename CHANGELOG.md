@@ -1,5 +1,20 @@
 # @fungi.computer/computer
 
+## 0.33.0
+
+### Minor Changes
+
+- Changes since 0.32.8:
+
+  - fix(memory): refuse multiply linked shared-note files
+  - feat(discord): share owner-authorized notes across channels
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/computer-contract@0.9.0
+  - @fungi.computer/cordyceps@0.6.9
+
 ## 0.32.8
 
 ### Patch Changes

@@ -191,6 +191,8 @@ import {
   agentWorkspacePath,
   createWorkspaceFilesPort,
   readBoundedWorkspaceText,
+  assertUnlinkedWorkspacePath,
+  readUnlinkedWorkspaceBytes,
   workspaceRoot,
   workspaceFileExists,
   listWorkspaceFiles,
@@ -2845,6 +2847,29 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
         );
         if (uncertain !== null) throw uncertain;
       } else unknown = await this.#pullForRead();
+      if (read.unlinked === true) {
+        const { total, bytes } = readUnlinkedWorkspaceBytes(
+          new SQLiteWorkspaceProvider(workspace.fs.db),
+          path,
+          byteOffset,
+          byteLength,
+          maximumBytes,
+        );
+        signal?.throwIfAborted();
+        return {
+          offset: byteOffset,
+          total,
+          length: bytes.byteLength,
+          savedCopy: unknown !== null,
+          ...(requireCurrent === true && { current: true as const }),
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(bytes);
+              controller.close();
+            },
+          }),
+        };
+      }
       const stat = await workspace.fs.stat(path).catch((cause: unknown) => {
         throw unknown ?? cause;
       });
@@ -4011,6 +4036,8 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     const commit = () =>
       this.state.storage.transactionSync(() => {
         accept();
+        if (replacement.unlinked === true)
+          assertUnlinkedWorkspacePath(provider, replacement.path);
         if (replacement.expectedContent === null) {
           if (workspaceFileExists(provider, replacement.path))
             throw new ComputerFileConflict();

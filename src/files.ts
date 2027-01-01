@@ -20,6 +20,9 @@ import {
 } from "@fungi.computer/knapsack/files-read";
 import {
   replaceOutputSchema,
+  readInputSchema,
+  ComputerFileRangeError,
+  ComputerFileTooLargeError,
   type ComputerFileGlobInput,
   type ComputerFileGrepInput,
   type ComputerFileListInput,
@@ -144,6 +147,58 @@ export function readBoundedWorkspaceText(
     new Uint8Array(provider.readRangeSync(path, 0, stat.size)),
     path,
   );
+}
+
+/**
+ * A bounded, already-parsed absolute path. Use the provider's lstat, not a
+ * hand-written path resolver. Missing suffixes cannot hold links; existing
+ * components are checked from root to leaf before any file data is read.
+ * A multiply-linked file could alias a different index, so it is refused too.
+ */
+export function assertUnlinkedWorkspacePath(
+  provider: SQLiteWorkspaceProvider,
+  path: string,
+): void {
+  const parsed = readInputSchema.parse({ path });
+  const ancestors: string[] = [];
+  for (let at = parsed.path; ; at = posix.dirname(at)) {
+    ancestors.push(at);
+    if (at === "/") break;
+  }
+  for (const at of ancestors.reverse()) {
+    let stat;
+    try {
+      stat = provider.lstatSync(at);
+    } catch (cause) {
+      if (missingSchema.safeParse(cause).success) return;
+      throw cause;
+    }
+    if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink > 1))
+      throw Object.assign(
+        new Error("This operation needs an ordinary file path, not a link."),
+        { code: "ELOOP" },
+      );
+  }
+}
+
+/** Guard and read the byte window in one synchronous SQLite observation. */
+export function readUnlinkedWorkspaceBytes(
+  provider: SQLiteWorkspaceProvider,
+  path: string,
+  offset: number,
+  limit: number | undefined,
+  maximumBytes: number,
+) {
+  assertUnlinkedWorkspacePath(provider, path);
+  const stat = provider.statSync(path);
+  if (!stat.isFile()) throw new Error("Computer path is not a file");
+  if (offset > stat.size) throw new ComputerFileRangeError(stat.size);
+  const size = Math.min(limit ?? stat.size, stat.size - offset);
+  if (size > maximumBytes) throw new ComputerFileTooLargeError();
+  return {
+    total: stat.size,
+    bytes: new Uint8Array(provider.readRangeSync(path, offset, size)),
+  };
 }
 
 /** Adapt native Workspace.fs at the one real file boundary. */
