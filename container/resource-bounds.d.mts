@@ -34,3 +34,6 @@ export function boundedVmResources(input: {
   diskGib: number;
   pidsMax: number;
 }): { vcpus: number; memMib: number; diskGib: number; pidsMax: number };
+
+export const computerVmExtraMemoryMib: number;
+export function computerVmMemoryBytes(size: keyof typeof computerSizes): number;

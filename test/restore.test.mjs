@@ -1266,3 +1266,24 @@ test("the publication lookup stays off the ordinary list input", async (t) => {
     f.computer.call("list", { path: "/workspace", entry: "site" }),
   );
 });
+
+test("a full pending budget is released only after the actual Workspace restore finishes", async (t) => {
+  const pushed = [];
+  const f = await emptyGuest(t, {
+    pushed: async (value) => {
+      pushed.push(value);
+    },
+  });
+  f.connect();
+  const restoring = f.workspace.push("container");
+  await settle();
+  assert.deepEqual(
+    pushed,
+    [],
+    "a connected, responsive empty guest has not restored its files",
+  );
+  f.releaseAll();
+  await restoring;
+  assert.deepEqual(pushed, [{ backend: "container", runtimeId: "r1" }]);
+  assert.equal(f.restores.at(-1).phase, "finished");
+});

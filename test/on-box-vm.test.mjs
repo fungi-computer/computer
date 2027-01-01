@@ -150,6 +150,21 @@ test("the host's room comes with its inventory; a host that names none sets no n
     );
   answer({ "x-computer-vm-starts-left": "3" });
   assert.deepEqual(await host.room(), { vms: [], startsLeft: 3 });
+  answer({
+    "x-computer-vm-starts-left": "1",
+    "x-computer-vm-memory-room-bytes": String(6 * 1024 ** 3),
+  });
+  assert.deepEqual(await host.room(), {
+    vms: [],
+    startsLeft: 1,
+    memoryRoomBytes: 6 * 1024 ** 3,
+  });
+  answer({ "x-computer-vm-memory-room-bytes": "max" });
+  assert.deepEqual(await host.room(), {
+    vms: [],
+    startsLeft: null,
+    memoryRoomBytes: null,
+  });
   answer({});
   assert.deepEqual(await host.room(), { vms: [], startsLeft: null });
 });
@@ -514,4 +529,64 @@ test("a never-healthy owner Restart uses the host's cold-discard fence and never
     },
   );
   assert.deepEqual(paths, [`/vms/${"a".repeat(64)}/discard-cold`]);
+});
+
+test("restore acknowledgment is negotiated with the host and sent once for the exact runtime", async (t) => {
+  const calls = [];
+  const headers = { "x-computer-vm-memory-room-bytes": "2" };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({
+      url,
+      body: JSON.parse(
+        init.body === undefined
+          ? "null"
+          : Buffer.from(init.body).toString() || "null",
+      ),
+    });
+    return new globalThis.Response(
+      JSON.stringify(
+        url.endsWith("/healthy")
+          ? { ok: true }
+          : {
+              running: true,
+              healthy: true,
+              runtimeId: "boot.7",
+              exit: null,
+            },
+      ),
+      { headers },
+    );
+  });
+  const current = new OnBoxVmContainerHost(
+    { hostId: "hel1", origin: "https://box.example" },
+    env,
+    "a".repeat(64),
+  );
+  await current.markRestored("boot.7");
+  await current.markRestored("boot.7");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].body, { runtimeId: "boot.7", restored: true });
+});
+
+test("new Hub with an old host never sends the new restore field", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    calls.push(url);
+    return new globalThis.Response(
+      JSON.stringify({
+        running: true,
+        healthy: true,
+        runtimeId: "boot.7",
+        exit: null,
+      }),
+    );
+  });
+  const old = new OnBoxVmContainerHost(
+    { hostId: "hel1", origin: "https://box.example" },
+    env,
+    "a".repeat(64),
+  );
+  await old.markRestored("boot.7");
+  assert.equal(calls.length, 1);
+  assert.ok(!calls[0].endsWith("/healthy"));
 });

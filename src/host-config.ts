@@ -32,3 +32,5 @@ export const hostCapacityRegistrySchema = z.record(
   hostCapacitySchema,
 );
 export type HostCapacity = z.infer<typeof hostCapacitySchema>;
+
+export { computerVmMemoryBytes } from "../container/resource-bounds.mjs";

@@ -1,5 +1,15 @@
 # @fungi.computer/computer
 
+## 0.33.3
+
+### Patch Changes
+
+- Changes since 0.33.2:
+
+  - fix(computer): bound pending boot memory without double counting
+  - fix(computer): weigh queued boots by full memory size
+  - fix(computer): checkpoint memory start admission
+
 ## 0.33.2
 
 ### Patch Changes

@@ -82,3 +82,12 @@ export function boundedVmResources({ vcpus, memMib, diskGib, pidsMax }) {
     ),
   };
 }
+
+/** Existing per-VM VMM allowance, separate from the shared start reserve. */
+export const computerVmExtraMemoryMib = 512;
+/** Full boot commitment: configured guest memory plus its existing VMM allowance. */
+export function computerVmMemoryBytes(size) {
+  return (
+    (computerSizeResources(size).memMib + computerVmExtraMemoryMib) * 1024 ** 2
+  );
+}

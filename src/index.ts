@@ -1329,6 +1329,14 @@ class ContainerComputer extends ContainerComputerBase {
         onRestore: (restore) => {
           this.restored(restore);
         },
+        onPushed: async ({ backend, runtimeId }) => {
+          if (runtimeId === undefined) return;
+          const backing = attached.find(
+            (item) => attachedBackendId(item) === backend,
+          );
+          if (backing?.kind === "on-box-vm")
+            await this.onBoxVmHost(backing.hostId).markRestored(runtimeId);
+        },
         onPulled: ({ backend, runtimeId, unsavedFiles, unplacedFiles }) => {
           // A member's own machine keeps its files whatever happens here.
           if (!hostedBackend(attached, backend)) return;

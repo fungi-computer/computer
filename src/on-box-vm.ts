@@ -123,6 +123,7 @@ export class OnBoxVmHostUnregisteredError extends Error {
 export class OnBoxVmUnavailableError extends Error {
   /** The host's typed refusal, such as `scratch_capacity`; null when it names none. */
   readonly hostCode: string | null;
+  readonly hostResource: "disk" | "memory" | null;
   constructor(
     readonly operation: string,
     readonly status: number,
@@ -134,9 +135,20 @@ export class OnBoxVmUnavailableError extends Error {
     );
     this.name = "OnBoxVmUnavailableError";
     const body = Schema.decodeUnknownOption(
-      Schema.fromJsonString(Schema.Struct({ code: Schema.String })),
+      Schema.fromJsonString(
+        Schema.Struct({
+          code: Schema.String,
+          resource: Schema.optional(Schema.String),
+        }),
+      ),
     )(detail);
     this.hostCode = Option.isSome(body) ? body.value.code : null;
+    this.hostResource =
+      this.hostCode === "scratch_capacity"
+        ? Option.isSome(body) && body.value.resource === "memory"
+          ? "memory"
+          : "disk"
+        : null;
   }
 }
 
@@ -224,12 +236,18 @@ export type OnBoxVmInventory = z.infer<typeof vmInventorySchema>;
 export type OnBoxVmHostRoom = Readonly<{
   vms: OnBoxVmInventory;
   startsLeft: number | null;
+  memoryRoomBytes?: number | null;
 }>;
 const startsLeftSchema = z
   .string()
   .regex(/^\d{1,6}$/u)
   .transform(Number)
   .nullable();
+const memoryRoomBytesSchema = z
+  .string()
+  .regex(/^[0-9]+$/u)
+  .transform(Number)
+  .pipe(z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER));
 const vmStartSchema = z.lazy(() =>
   z.strictObject({
     runtimeId: z.string().min(1).max(128),
@@ -300,7 +318,7 @@ export class OnBoxVmUnreachableError extends Error {
 /** The host service's request bodies: a boot, or one interception to install. */
 type VmRequestBody =
   | Readonly<Record<string, never>>
-  | Readonly<{ runtimeId: string }>
+  | Readonly<{ runtimeId: string; restored?: true }>
   | Readonly<{
       env: Record<string, string>;
       enableInternet: boolean;
@@ -359,6 +377,8 @@ class VmColdRestartUnsupported extends Error {
 
 /** One Durable Object's view of its microVM through the host service. */
 export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
+  #memoryAdmissionSupported: boolean | undefined;
+  #restoredRuntimeId: string | undefined;
   readonly #placement: OnBoxVmPlacement;
   readonly #env: OnBoxVmEnv;
   readonly #vmId: string;
@@ -437,6 +457,9 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
         const detail = (await response.text()).slice(0, 400);
         throw new OnBoxVmUnavailableError(operation, response.status, detail);
       }
+      this.#memoryAdmissionSupported = response.headers.has(
+        "x-computer-vm-memory-room-bytes",
+      );
       return await read(response);
     } catch (cause) {
       caller?.throwIfAborted();
@@ -484,12 +507,24 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
 
   /** The inventory with the room left beside it, for whoever admits starts. */
   room(): Promise<OnBoxVmHostRoom> {
-    return this.#request("inventory", async (response) => ({
-      vms: vmInventorySchema.parse(await response.json()),
-      startsLeft: startsLeftSchema.parse(
+    return this.#request("inventory", async (response) => {
+      const vms = vmInventorySchema.parse(await response.json());
+      const startsLeft = startsLeftSchema.parse(
         response.headers.get("x-computer-vm-starts-left"),
-      ),
-    }));
+      );
+      const memory = response.headers.get("x-computer-vm-memory-room-bytes");
+      if (memory === null) return { vms, startsLeft };
+      return {
+        vms,
+        startsLeft,
+        memoryRoomBytes: z
+          .union([
+            z.literal("max").transform(() => null),
+            memoryRoomBytesSchema,
+          ])
+          .parse(memory),
+      };
+    });
   }
 
   start(
@@ -515,6 +550,19 @@ export class OnBoxVmContainerHost implements IWorkspaceContainerAPI {
     return this.#boot("restart", env, enableInternet, {
       expectedRuntimeId,
     });
+  }
+
+  /** Release a boot budget only after Workspace's full push has completed. */
+  async markRestored(runtimeId: string): Promise<void> {
+    if (this.#restoredRuntimeId === runtimeId) return;
+    if (this.#memoryAdmissionSupported === undefined) await this.state();
+    // An older host has no pending memory budget and rejects unknown fields.
+    if (this.#memoryAdmissionSupported)
+      await this.#call("healthy", z.strictObject({ ok: z.literal(true) }), {
+        runtimeId,
+        restored: true,
+      });
+    this.#restoredRuntimeId = runtimeId;
   }
 
   async markHealthy(runtimeId: string) {
