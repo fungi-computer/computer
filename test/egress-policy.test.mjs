@@ -3,9 +3,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { Buffer } from "node:buffer";
+import { gzipSync } from "node:zlib";
 import { URL } from "node:url";
 import { fromNodeSqlite } from "@fungi.computer/watchdog/node-sqlite";
 import {
+  anonymousRequest,
+  anonymousResponse,
   computerEgressDenied,
   computerEgressRefusalHeader,
   decideComputerEgress,
@@ -582,3 +586,75 @@ for (const [decision, text] of Object.entries(refusals))
     assert.equal(await response.text(), `Computer egress denied: ${text}\n`);
     assert.equal(JSON.parse(log.mock.calls[0].arguments[0]).decision, decision);
   });
+
+// Portable policy laws; the real HTTP/framing witness lives with the Hub's
+// pinned-celld gateway proof, rather than a second proxy scaffold here.
+test("anonymous Git transport keeps encoded bytes and metadata for clone and move", async (t) => {
+  const body = gzipSync(Buffer.from("synthetic Git wants\n".repeat(200)));
+  for (const mode of ["clone", "move"]) {
+    await t.test(mode, async () => {
+      const url = new URL("https://github.com/owner/repo.git/git-upload-pack");
+      const request = new globalThis.Request(url, {
+        method: "POST",
+        body,
+        headers: {
+          "content-type": "application/x-git-upload-pack-request",
+          "content-encoding": "gzip",
+          "content-length": String(body.length),
+          authorization: "Basic fixture",
+          cookie: "fixture=private",
+          expect: "100-continue",
+        },
+      });
+      const sent = anonymousRequest(request, url, { body: mode });
+      assert.equal(sent.headers.get("content-encoding"), "gzip");
+      assert.equal(sent.headers.get("content-length"), null);
+      assert.equal(
+        sent.headers.get("content-type"),
+        "application/x-git-upload-pack-request",
+      );
+      for (const name of ["authorization", "cookie", "expect"])
+        assert.equal(sent.headers.has(name), false, name);
+      assert.deepEqual(Buffer.from(await sent.arrayBuffer()), body);
+      if (mode === "clone")
+        assert.deepEqual(Buffer.from(await request.arrayBuffer()), body);
+      else assert.equal(request.bodyUsed, true);
+    });
+  }
+});
+
+for (const method of ["GET", "HEAD", "POST"]) {
+  test(
+    "anonymous " + method + " without a body leaves framing to the HTTP client",
+    async () => {
+      const url = new URL("https://github.com/owner/repo.git/git-upload-pack");
+      const request = new globalThis.Request(url, {
+        method,
+        headers: { "content-length": method === "POST" ? "0" : "7" },
+      });
+      const sent = anonymousRequest(request, url);
+      assert.equal(sent.body, null);
+      assert.equal(sent.headers.get("content-length"), null);
+      assert.equal(sent.headers.get("transfer-encoding"), null);
+      assert.equal(await sent.text(), "");
+    },
+  );
+}
+
+test("anonymous replies keep compressed representation bytes and metadata without cookies", async () => {
+  const body = gzipSync(Buffer.from("synthetic pack bytes\n".repeat(200)));
+  const response = anonymousResponse(
+    new globalThis.Response(body, {
+      headers: {
+        "content-type": "application/x-git-upload-pack-result",
+        "content-encoding": "gzip",
+        "content-length": String(body.length),
+        "set-cookie": "fixture=private",
+      },
+    }),
+  );
+  assert.equal(response.headers.get("content-encoding"), "gzip");
+  assert.equal(response.headers.get("content-length"), String(body.length));
+  assert.equal(response.headers.has("set-cookie"), false);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), body);
+});

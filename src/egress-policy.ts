@@ -62,6 +62,7 @@ const downloadFolders: ReadonlyMap<string, string> = new Map([
 const anonymousRequestHeaders = [
   "accept",
   "accept-encoding",
+  "content-encoding",
   "content-type",
   "if-modified-since",
   "if-none-match",
@@ -261,7 +262,7 @@ export function decideComputerEgress(
 }
 
 /** Remove all caller credentials and forward only transport headers needed by
- * anonymous registries and Git smart HTTP. `body: "move"` hands the caller's
+ * anonymous registries and Git smart HTTP. The HTTP client owns request framing. `body: "move"` hands the caller's
  * stream over once (a push, which never has an anonymous attempt). */
 export function anonymousRequest(
   request: Request,
@@ -523,7 +524,6 @@ export function computerEgressDenied(
 const originGitRequestHeaders = [
   ...anonymousRequestHeaders,
   "authorization",
-  "content-encoding",
 ] as const;
 
 /**

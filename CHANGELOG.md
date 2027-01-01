@@ -1,5 +1,23 @@
 # @fungi.computer/computer
 
+## 0.32.4
+
+### Patch Changes
+
+- Changes since 0.32.3:
+
+  - fix(computer): leave egress request framing to the HTTP client
+  - fix(computer): preserve encoded egress request bodies
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.67.0
+  - @fungi.computer/watchdog@0.5.3
+  - @fungi.computer/knapsack@0.7.6
+  - @fungi.computer/computer-contract@0.8.5
+  - @fungi.computer/seam@0.3.1
+  - @fungi.computer/cordyceps@0.6.5
+
 ## 0.32.3
 
 ### Patch Changes
