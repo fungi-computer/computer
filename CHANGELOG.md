@@ -1,5 +1,13 @@
 # @fungi.computer/computer
 
+## 0.32.8
+
+### Patch Changes
+
+- Changes since 0.32.7:
+
+  - fix(hub): stream clones with bounded live-authority checks
+
 ## 0.32.7
 
 ### Patch Changes

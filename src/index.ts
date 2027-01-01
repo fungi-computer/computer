@@ -2172,11 +2172,10 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     }
     let workspace: Workspace;
     try {
-      if (!(await this.containerRunning(route.backing))) {
-        if (record.nativeOpened)
-          await this.#closeExecution(invocationId, "native_exit");
-        return false;
-      }
+      // Host inventory can be absent or older than a newer native subscriber
+      // observation. It denies this check, but cannot prove this invocation
+      // exited. Only native exit evidence or its owning caller retires it.
+      if (!(await this.containerRunning(route.backing))) return false;
       workspace = await this.readyWorkspace();
     } catch {
       return false;
