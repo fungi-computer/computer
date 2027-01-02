@@ -1,5 +1,13 @@
 # @fungi.computer/computer
 
+## 0.33.4
+
+### Patch Changes
+
+- Changes since 0.33.3:
+
+  - fix(computer): revert start-memory admission after staging queue stall
+
 ## 0.33.3
 
 ### Patch Changes

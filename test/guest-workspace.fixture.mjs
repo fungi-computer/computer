@@ -113,15 +113,7 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
    */
   async function emptyGuest(
     t,
-    {
-      local = false,
-      wired = false,
-      seed,
-      applied,
-      scan,
-      leftBehind,
-      pushed,
-    } = {},
+    { local = false, wired = false, seed, applied, scan, leftBehind } = {},
   ) {
     const backendId = local ? "local-mac" : "container";
     const {
@@ -310,7 +302,6 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
           now: () => Date.now(),
           restorable: () => !local,
           backends: [{ id: backendId, type: "container", connect }],
-          onPushed: pushed,
           onRestore: (restore) => {
             restores.push(restore);
             computer.onRestore(restore);
