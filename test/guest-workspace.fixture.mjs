@@ -58,6 +58,7 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
       stdin: {
         contents:
           'export { ComputerDO } from "./dist/index.js";\n' +
+          'export { answerWithin } from "@fungi.computer/cairn/deadline";\n' +
           'export { LocalWorkspaceBackend } from "./dist/local-backend.js";\n' +
           'export { Workspace } from "@fungi.computer/cloudflare-computer";\n' +
           'export { RuntimeRecovery } from "./dist/runtime-recovery.js";\n' +
@@ -113,7 +114,17 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
    */
   async function emptyGuest(
     t,
-    { local = false, wired = false, seed, applied, scan, leftBehind } = {},
+    {
+      local = false,
+      wired = false,
+      seed,
+      applied,
+      scan,
+      leftBehind,
+      watermarks,
+      shell = {},
+      portFetch,
+    } = {},
   ) {
     const backendId = local ? "local-mac" : "container";
     const {
@@ -164,7 +175,10 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
       },
       fetchObjects: (hashes) => server.fetchObjects(hashes),
       hasObjects: (hashes) => server.hasObjects(hashes),
-      watermarks: () => server.watermarks(),
+      watermarks: async () => {
+        await watermarks?.();
+        return server.watermarks();
+      },
       push: async (input) => {
         const answer = await server.push(input);
         await applied?.();
@@ -198,7 +212,7 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
       deleteAlarm: async () => undefined,
     };
     const lines = [];
-    for (const level of ["log", "error"])
+    for (const level of ["log", "warn", "error"])
       t.mock.method(console, level, (line) => void lines.push(String(line)));
 
     let workspace;
@@ -212,7 +226,10 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
         return Promise.resolve(running);
       }
       getWorkspaceContainer() {
-        return { status: async () => ({ running: true, runtimeId: "r1" }) };
+        return {
+          status: async () => ({ running: true, runtimeId: "r1" }),
+          port: () => ({ fetch: portFetch }),
+        };
       }
       workspace() {
         return workspace ?? super.workspace();
@@ -256,7 +273,7 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
       save(options) {
         return this.saveTerminalWorkspace(
           { kind: "platform-container" },
-          undefined,
+          options?.holdWrites ? "r1" : undefined,
           options,
         );
       }
@@ -268,6 +285,9 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
       }
       runtime() {
         return this.storedRuntimeState("r1", "container");
+      }
+      check(options) {
+        return this.checkWorkspace("container", options);
       }
       restart(...args) {
         return this.discardHostedRuntime(...args);
@@ -283,12 +303,14 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
     ctx.container = { running: true };
     if (local) computer.localConnections.online = () => true;
     const restores = [];
+    let connections = 0;
     const connect = async () => {
+      connections++;
       await connecting.promise;
       return {
         runtimeId: "r1",
         sync: "remote",
-        rpc: { sync: rpc, shell: {} },
+        rpc: { sync: rpc, shell },
         close: async () => undefined,
       };
     };
@@ -297,6 +319,7 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
     workspace = wired
       ? computer.workspace()
       : new Workspace({
+          answerWithin: loaded.answerWithin,
           storage,
           // Looked up on each call, so that a test's clock is the Workspace's too.
           now: () => Date.now(),
@@ -344,6 +367,7 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
       release,
       releaseAll,
       connect: () => connecting.resolve(),
+      connections: () => connections,
       freeze: (value = true) => (frozen = value),
       resume: () => {
         frozen = false;
@@ -369,6 +393,10 @@ export function guestWorkspaceFixture({ extraExports = "" } = {}) {
         emptied();
         await workspace.push(backendId);
       },
+      guestCopiedBytes: () =>
+        guest.scalar(
+          "SELECT coalesce(sum(length(bytes)), 0) FROM vfs_blob_bytes",
+        ),
       guestFiles: () => new SQLiteWorkspaceProvider(guest),
       guestText: (path) =>
         new TextDecoder().decode(

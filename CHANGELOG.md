@@ -1,5 +1,23 @@
 # @fungi.computer/computer
 
+## 0.34.3
+
+### Patch Changes
+
+- Changes since 0.34.2:
+
+  - fix(hub): explain failed Computer reads and Retry
+  - fix(computer): keep owner controls available during saves
+  - fix(computer): release stopped-runtime slots despite hung saves
+  - fix(computer): preserve busy starts and in-flight saves
+  - fix(computer): end unanswered Starts through the current owners
+  - fix(computer): fence late probes and keep answering usage monotone
+  - fix(computer): checkpoint host-confirmed restart and answering usage
+  - fix(computer): end frozen guest waits and cancel waiting starts
+
+- Updated dependencies
+  - @fungi.computer/cordyceps@0.6.15
+
 ## 0.34.2
 
 ### Patch Changes

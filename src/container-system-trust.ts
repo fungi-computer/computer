@@ -1,9 +1,21 @@
 import { z } from "zod";
+import { answerWithin } from "@fungi.computer/cairn/deadline";
 import type { BackendHandle } from "@fungi.computer/cloudflare-computer";
 import {
   CloudflareContainerBackend,
   type CloudflareContainerBackendOptions,
 } from "@fungi.computer/cloudflare-computer/backends/container";
+
+function withinTrustAnswer<T>(call: (signal: AbortSignal) => Promise<T>) {
+  return answerWithin(
+    {
+      service: "Your Computer",
+      ms: 30_000,
+      note: "Your Computer does not answer. Saved files are safe; unsaved changes have not been discarded.",
+    },
+    call,
+  );
+}
 
 /** Prepare intercepted HTTPS trust after the native backend installs its CA. */
 export class SystemTrustContainerBackend extends CloudflareContainerBackend {
@@ -35,10 +47,12 @@ export class SystemTrustContainerBackend extends CloudflareContainerBackend {
     await this.storage.delete(key);
     if (!this.#intercepted) return handle;
     try {
-      await installContainerSystemTrust(handle.rpc.shell);
+      await withinTrustAnswer((signal) =>
+        installContainerSystemTrust(handle.rpc.shell, signal),
+      );
       return handle;
     } catch (error) {
-      await handle.close().catch((cause: unknown) => {
+      await withinTrustAnswer(() => handle.close()).catch((cause: unknown) => {
         console.error("Computer trust setup cleanup failed", cause);
         return undefined;
       });
@@ -49,6 +63,7 @@ export class SystemTrustContainerBackend extends CloudflareContainerBackend {
 
 async function installContainerSystemTrust(
   shell: BackendHandle["rpc"]["shell"],
+  signal: AbortSignal,
 ): Promise<void> {
   // computerd runs without root, so create its OpenSSL bundle in /tmp. The
   // atomic rename lets simultaneous connections prepare the same CA safely.
@@ -65,10 +80,20 @@ async function installContainerSystemTrust(
     timeoutMs: 10_000,
   });
   const reader = execution.events.getReader();
+  const cancel = () => {
+    void reader.cancel(signal.reason).catch((cause: unknown) => {
+      console.error("Computer trust setup stream cancellation failed", cause);
+    });
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  let succeeded = false;
   try {
+    signal.throwIfAborted();
     let exitCode: number | undefined;
     for (;;) {
       const event = await reader.read();
+      signal.throwIfAborted();
       if (event.done) break;
       if (event.value.name === "exit") exitCode = event.value.code;
     }
@@ -80,14 +105,16 @@ async function installContainerSystemTrust(
       throw new Error(
         `Computer intercepted HTTPS trust setup failed (exit ${String(exitCode)})`,
       );
-  } catch (error) {
-    await shell.disposeExec({ id: execution.id }).catch((cause: unknown) => {
+    succeeded = true;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+    await withinTrustAnswer(() =>
+      shell.disposeExec({ id: execution.id }),
+    ).catch((cause: unknown) => {
+      if (succeeded) throw cause;
       console.error("Computer trust setup cleanup failed", cause);
       return undefined;
     });
-    throw error;
-  } finally {
-    reader.releaseLock();
   }
-  await shell.disposeExec({ id: execution.id });
 }

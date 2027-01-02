@@ -28,6 +28,7 @@ export {
 export { ComputerRuntimeUsage } from "./runtime-usage.js";
 export {
   ComputerStartDisconnectedError,
+  ComputerStartCancelledError,
   ComputerSaveFailedError,
   type ComputerStopAgreement,
   type ComputerStopRequest,

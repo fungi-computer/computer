@@ -9,6 +9,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { computerSizeSchema, type ComputerSize } from "./computer-backends.js";
 import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -271,6 +272,32 @@ const vmHostSleepBackstopMs = 24 * 60 * 60 * 1_000;
 
 /** A bounded control-plane wait, not the VM's execution or allocation lifetime. */
 const vmControlTimeoutMs = 60_000;
+
+/**
+ * vmd publishes a running VM before its tap supplies the runtime identity.
+ * Wait through that preparation under the existing control-plane bound;
+ * neither an unnamed boot nor a missing answer confirms an old VM's end.
+ * This only reads status: it never starts or stops a VM.
+ */
+export function readNamedVmState(
+  read: (signal: AbortSignal) => Promise<OnBoxVmState>,
+): Promise<OnBoxVmState> {
+  return answerWithin(
+    {
+      service: "The Computer server's runtime identity",
+      ms: vmControlTimeoutMs,
+      note: "The host outcome is unknown; no replacement has been confirmed.",
+    },
+    async (signal) => {
+      let current = await read(signal);
+      while (current.running && current.runtimeId === null) {
+        await Effect.runPromise(Effect.sleep(100), { signal });
+        current = await read(signal);
+      }
+      return current;
+    },
+  );
+}
 
 /** The host's outcome is unknown after a timeout; this is not evidence of offline. */
 export class OnBoxVmTimeoutError extends Data.TaggedError(

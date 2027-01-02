@@ -1,4 +1,5 @@
 import { setImmediate } from "node:timers";
+import { answerWithin } from "@fungi.computer/cairn/deadline";
 import { setTimeout as sleep } from "node:timers/promises";
 /* global console, ReadableStream, TextEncoder, EventTarget, Event */
 import assert from "node:assert/strict";
@@ -74,6 +75,7 @@ test("Local and hosted search roots and entries have the same visibility", async
   );
   const db = new DatabaseSync(":memory:");
   const workspace = new Workspace({
+    answerWithin,
     storage: {
       sql: {
         exec(query, ...bindings) {
@@ -231,6 +233,7 @@ test("Local and hosted search roots and entries have the same visibility", async
 test("Agent and shared REST search skip Git metadata and gitignored files with unchanged wire shapes", async () => {
   const db = new DatabaseSync(":memory:");
   const workspace = new Workspace({
+    answerWithin,
     storage: {
       sql: {
         exec(query, ...bindings) {
@@ -502,6 +505,7 @@ async function runCommand({
   };
   const open = (extra) =>
     new Workspace({
+      answerWithin,
       storage,
       backends: [computerTransportBackend(backend)],
       defaultBackend: "vm",
@@ -579,6 +583,7 @@ test("an uncertain dispatch failure never replays the command", async () => {
 test("provider preserves binary views, ranged I/O and encoded reads", async () => {
   const db = new DatabaseSync(":memory:");
   const workspace = new Workspace({
+    answerWithin,
     storage: {
       sql: {
         exec(query, ...bindings) {
@@ -632,6 +637,7 @@ test("every completed pull tells the host what the backend left out", async (t) 
   let unplacedFiles;
   const pulls = [];
   const workspace = new Workspace({
+    answerWithin,
     storage: {
       sql: {
         exec(query, ...bindings) {
@@ -698,6 +704,7 @@ test("Workspace requests open-file confirmation only for a teardown checkpoint",
   }
   const cursor = { rev: 0, path: null };
   const workspace = new Workspace({
+    answerWithin,
     storage: {
       sql: {
         exec(query, ...bindings) {
@@ -841,6 +848,7 @@ for (const [operation, stage] of [
       },
     };
     const workspace = new Workspace({
+      answerWithin,
       storage: {
         sql: {
           exec(query, ...bindings) {
@@ -952,6 +960,7 @@ function connectingWorkspace(t, { failKill = false } = {}) {
   let connections = 0;
   let closes = 0;
   const workspace = new Workspace({
+    answerWithin,
     storage: {
       sql: {
         exec(query, ...bindings) {

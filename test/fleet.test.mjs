@@ -1,3 +1,8 @@
+import {
+  guestWorkspaceFixture,
+  settle,
+  storeBytes,
+} from "./guest-workspace.fixture.mjs";
 import { computerReasonWithoutNames } from "@fungi.computer/agar/computer-contracts";
 import { RuntimeRecovery } from "../dist/runtime-recovery.js";
 import { PullPendingTracker } from "../dist/pull-pending.js";
@@ -841,6 +846,8 @@ test("multiple Computers start through the same fleet owner without crossing bac
         backend: {
           requireHostedRoute: () => ({ backing, id: computerId }),
           workspace: () => ({
+            check: async () => undefined,
+            close: async () => undefined,
             push: async (id) => {
               calls.push(id);
               return 0;
@@ -919,6 +926,109 @@ const hostGrant = (computerId) => ({
   actions: new Set(["start"]),
   expiresAt: Number.MAX_SAFE_INTEGER,
   provenance: { actor: "owner" },
+});
+
+const { emptyGuest: stuckStartingGuest } = guestWorkspaceFixture();
+
+test("owner Stop is no longer busy after a frozen guest's start exceeds every sync and queued-start limit", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const held = Promise.withResolvers();
+  let reconciling = false;
+  const guest = await stuckStartingGuest(t, {
+    watermarks: () => {
+      reconciling = true;
+      return held.promise;
+    },
+  });
+  guest.connect();
+  guest.releaseAll();
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: false,
+    backend: {
+      workspace: () => guest.workspace,
+      requireHostedRoute: () => ({
+        id: "container",
+        backing: { kind: "platform-container" },
+      }),
+      describeBackends: () => [],
+      attachedBackends: () => [{ kind: "platform-container" }],
+    },
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const waking = f.fleet
+    .startHostedComputer((backing, run) =>
+      f.fleet.run(hostGrant("sleeper"), backing, run, "start"),
+    )
+    .catch((cause) => cause);
+  try {
+    await settle();
+    assert.equal(
+      reconciling,
+      true,
+      "real Workspace is waiting on guest watermarks",
+    );
+    assert.equal((await f.fleet.readComputerState()).state, "starting");
+    assert.equal(f.fleet.hasPendingOperations, true);
+    f.clock.now += 31 * minute;
+    t.mock.timers.tick(31 * minute);
+    await settle();
+    const stop = await f.fleet.stopHostedComputer();
+    assert.notDeepEqual(
+      stop,
+      { error: "busy" },
+      "Stop still refuses after 31 minutes: watermark reconciliation has no deadline",
+    );
+    assert.match((await waking).message, /Your Computer does not answer/u);
+  } finally {
+    held.resolve();
+    await waking;
+    f.database.close();
+  }
+});
+
+test("owner Stop cancels a frozen guest's waiting Start without waiting for its deadline", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const held = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const guest = await stuckStartingGuest(t, {
+    watermarks: () => {
+      entered.resolve();
+      return held.promise;
+    },
+  });
+  guest.connect();
+  guest.releaseAll();
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: false,
+    backend: {
+      workspace: () => guest.workspace,
+      requireHostedRoute: () => ({
+        id: "container",
+        backing: { kind: "platform-container" },
+      }),
+      describeBackends: () => [],
+      attachedBackends: () => [{ kind: "platform-container" }],
+    },
+  });
+  const starting = f.fleet
+    .startHostedComputer((backing, run) =>
+      f.fleet.run(hostGrant("sleeper"), backing, run, "start"),
+    )
+    .catch((cause) => cause);
+  try {
+    await entered.promise;
+    assert.deepEqual(await f.fleet.stopHostedComputer(), { state: "sleeping" });
+    assert.equal((await starting).name, "ComputerStartCancelledError");
+    assert.equal(f.fleet.hasPendingOperations, false);
+    assert.equal(f.runtime.running, false);
+    held.resolve();
+    await settle();
+    assert.equal((await f.fleet.readComputerState()).state, "sleeping");
+  } finally {
+    held.resolve();
+    await starting;
+    f.database.close();
+  }
 });
 
 /** One Computer on a fake clock; `vm` selects the on-box VM backing. */
@@ -3532,6 +3642,493 @@ test("a delete finishes without a retired VM host that still has a VM on record,
         .some((fact) => fact.event === "computer_erasure_vm_left_behind"),
     );
   } finally {
+    f.database.close();
+  }
+});
+
+test("a busy Stop leaves a running command and waiting Start unchanged", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const entered = Promise.withResolvers();
+  const releaseCommand = Promise.withResolvers();
+  const releaseStart = Promise.withResolvers();
+  let startSignal;
+  let closes = 0;
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: false,
+    backend: {
+      workspace: () => ({
+        push: (_id, { signal }) => {
+          startSignal = signal;
+          entered.resolve();
+          return new Promise((resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+            void releaseStart.promise.then(resolve, reject);
+          });
+        },
+        check: async () => undefined,
+        close: async () => {
+          closes++;
+        },
+      }),
+      requireHostedRoute: () => ({
+        id: "container",
+        backing: { kind: "platform-container" },
+      }),
+    },
+  });
+  const command = f.fleet.run(
+    hostGrant("sleeper"),
+    f.backing,
+    () => releaseCommand.promise,
+  );
+  const starting = f.fleet
+    .startHostedComputer((_backing, run) => run())
+    .catch((cause) => cause);
+  try {
+    await entered.promise;
+    assert.deepEqual(await f.fleet.stopHostedComputer(), { error: "busy" });
+    assert.equal(startSignal.aborted, false);
+    releaseStart.resolve();
+    assert.deepEqual(await starting, { state: "running" });
+    assert.equal(
+      closes,
+      0,
+      "a busy refusal must not cut another command's transport",
+    );
+    assert.deepEqual(f.destroyed, []);
+    assert.equal(f.runtime.running, true);
+  } finally {
+    releaseStart.resolve();
+    releaseCommand.resolve();
+    await command;
+    await starting;
+    f.database.close();
+  }
+});
+
+for (const [label, saveOnly] of [
+  ["checkpoint", true],
+  ["double save", false],
+]) {
+  test(
+    "a held " + label + " is pending hosted work until its real save finishes",
+    async (t) => {
+      const { FleetLifecycle } = await import("../dist/fleet/index.js");
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const f = bumpedFleet(t, FleetLifecycle, {
+        save: async () => {
+          entered.resolve();
+          await release.promise;
+        },
+      });
+      const saving = f.bump(saveOnly ? { saveOnly: true } : {});
+      try {
+        await entered.promise;
+        assert.equal(
+          f.fleet.hasPendingOperations,
+          true,
+          "Stop/cancel must see the save as hosted work, not cut its Workspace",
+        );
+      } finally {
+        release.resolve();
+        await saving;
+      }
+      assert.equal(f.fleet.hasPendingOperations, false);
+    },
+  );
+}
+
+test("a cancelled partial restore never turns unsent saved files into tombstones", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const guest = await stuckStartingGuest(t);
+  guest.connect();
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: false,
+    backend: {
+      workspace: () => guest.workspace,
+      requireHostedRoute: () => ({
+        id: "container",
+        backing: { kind: "platform-container" },
+      }),
+      describeBackends: () => [],
+      attachedBackends: () => [{ kind: "platform-container" }],
+    },
+  });
+  const paths = ["/workspace/AGENTS.md"];
+  for (let file = 0; file * 8 * 1024 * 1024 < storeBytes; file++)
+    paths.push("/workspace/large-" + file);
+  const saved = async () =>
+    Promise.all(
+      paths.map(
+        async (path) =>
+          new Uint8Array(
+            await new Response(
+              await guest.workspace.fs.readFile(path),
+            ).arrayBuffer(),
+          ),
+      ),
+    );
+  const before = await saved();
+  const deletions = () =>
+    guest.workspace.db.all(
+      "SELECT rev, path FROM vfs_changes WHERE op = 'delete' ORDER BY rev, path",
+    );
+  assert.deepEqual(deletions(), []);
+  const starting = f.fleet
+    .startHostedComputer((backing, run) =>
+      f.fleet.run(hostGrant("sleeper"), backing, run, "start"),
+    )
+    .catch((cause) => cause);
+  const releaseCommand = Promise.withResolvers();
+  let command;
+  try {
+    for (
+      let turn = 0;
+      turn < 512 &&
+      guest.guestCopiedBytes() < Math.min(storeBytes / 2, 8 * 1024 * 1024);
+      turn++
+    ) {
+      guest.release();
+      await settle(2);
+    }
+    assert.ok(
+      guest.guestCopiedBytes() >= Math.min(storeBytes / 2, 8 * 1024 * 1024),
+      "real guest received part of the restore's objects",
+    );
+    assert.ok(guest.guestCopiedBytes() < storeBytes, "restore is not complete");
+    assert.throws(
+      () => guest.guestText("/workspace/AGENTS.md"),
+      { code: "ENOENT" },
+      "paths are committed only after the object stream",
+    );
+    command = f.fleet.run(
+      hostGrant("sleeper"),
+      f.backing,
+      () => releaseCommand.promise,
+    );
+    // Exercise an already-admitted cancellation, not a new busy refusal.
+    await f.fleet.cancelStarting();
+    assert.equal((await starting).name, "ComputerStartCancelledError");
+    assert.equal(f.runtime.running, true);
+    await guest.workspace.pull("container");
+    assert.ok(
+      guest.guestCopiedBytes() < storeBytes,
+      "pull did not first finish the restore",
+    );
+    assert.throws(() => guest.guestText("/workspace/AGENTS.md"), {
+      code: "ENOENT",
+    });
+    assert.deepEqual(
+      await saved(),
+      before,
+      "a later pull cannot delete or replace any saved file",
+    );
+    assert.deepEqual(deletions(), [], "no unsent path became a host tombstone");
+    assert.equal(f.runtime.running, true);
+  } finally {
+    guest.releaseAll();
+    releaseCommand.resolve();
+    await command;
+    await starting;
+    f.database.close();
+  }
+});
+
+test("a metered replacement records its open runtime id before Start resolves", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const { MeteredContainerHost } =
+    await import("../dist/metered-container-host.js");
+  const report = Promise.withResolvers();
+  let settled = false;
+  let metered;
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: false,
+    backend: {
+      workspace: () => ({
+        push: async () => {
+          await metered.start({}, false);
+        },
+        check: async () => undefined,
+        close: async () => undefined,
+      }),
+      requireHostedRoute: () => ({
+        id: "container",
+        backing: { kind: "platform-container" },
+      }),
+    },
+  });
+  f.fleet.usage.endForRestart("runtime-one", f.clock.now);
+  metered = new MeteredContainerHost(
+    { start: async () => ({ runtimeId: "replacement-runtime" }) },
+    f.backing,
+    () => "default",
+    async (start) => {
+      await report.promise;
+      f.fleet.containerRuntimeStarted(start);
+    },
+  );
+  const starting = f.fleet
+    .startHostedComputer((_backing, run) => run())
+    .then((state) => {
+      settled = true;
+      assert.equal(f.fleet.openRuntimeId(f.backing), "replacement-runtime");
+      return state;
+    });
+  try {
+    await settle();
+    assert.equal(
+      settled,
+      false,
+      "Start waits for the real metered host's report",
+    );
+    report.resolve();
+    assert.deepEqual(await starting, { state: "running" });
+  } finally {
+    report.resolve();
+    await starting;
+    f.database.close();
+  }
+});
+
+test("a returned checkpoint keeps its save scope until the write barrier is released", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const guest = await stuckStartingGuest(t);
+  guest.connect();
+  guest.releaseAll();
+  const f = idleFleet(t, FleetLifecycle, { vm: false });
+  // The same protected lifetime hook supplied by Hub's Computer runtime.
+  guest.computer.beginWorkspaceSave = () => f.fleet.beginWorkspaceSave();
+  const checkpoint = await guest.computer.save({ holdWrites: true });
+  try {
+    assert.equal(
+      f.fleet.hasPendingOperations,
+      true,
+      "a returned checkpoint is still held work",
+    );
+    checkpoint.assertHeld();
+  } finally {
+    checkpoint[Symbol.dispose]();
+    f.database.close();
+  }
+  assert.equal(f.fleet.hasPendingOperations, false);
+});
+
+test("a cancelled Start can unwind after Stop claims maintenance before admission", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const admitted = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: false,
+    backend: {
+      workspace: () => ({ close: async () => undefined }),
+      requireHostedRoute: () => ({
+        id: "container",
+        backing: { kind: "platform-container" },
+      }),
+      describeBackends: () => [],
+      attachedBackends: () => [{ kind: "platform-container" }],
+    },
+  });
+  const starting = f.fleet
+    .startHostedComputer(async (backing, run) => {
+      admitted.resolve();
+      await release.promise;
+      return f.fleet.run(hostGrant("sleeper"), backing, run, "start");
+    })
+    .catch((cause) => cause);
+  await admitted.promise;
+  const stopping = f.fleet.stopHostedComputer({});
+  release.resolve();
+  try {
+    assert.equal((await starting).name, "ComputerStartCancelledError");
+    assert.deepEqual(await stopping, { state: "sleeping" });
+  } finally {
+    f.database.close();
+  }
+});
+
+test("an unnamed live VM observation keeps the old meter and reservation even during a save", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const f = idleFleet(t, FleetLifecycle, { vm: true });
+  const save = f.fleet.beginWorkspaceSave();
+  f.fleet.takeFacts();
+  f.runtime.runtimeId = null;
+  try {
+    assert.deepEqual(await f.fleet.observe(), [f.backing]);
+    assert.equal(f.fleet.openRuntimeId(f.backing), "runtime-one");
+    assert.equal(await f.fleet.endedAt("runtime-one", f.backing), null);
+    assert.equal(
+      f.fleet.takeFacts().some((fact) => fact.kind === "reservation.release"),
+      false,
+    );
+    f.runtime.runtimeId = "replacement-runtime";
+    assert.deepEqual(await f.fleet.observe(), []);
+    assert.equal(f.fleet.openRuntimeId(f.backing), undefined);
+  } finally {
+    save[Symbol.dispose]();
+    f.database.close();
+  }
+});
+
+test("owner Stop waits for its real save behind a terminal save and keeps the guest bytes", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  let held;
+  const guest = await stuckStartingGuest(t, { scan: () => held?.promise });
+  guest.connect();
+  guest.releaseAll();
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: false,
+    backend: {
+      workspace: () => guest.workspace,
+      syncRecycledWorkspace: (_backing, _runtimeId, options) =>
+        guest.computer.save(options),
+      requireHostedRoute: () => ({
+        id: "container",
+        backing: { kind: "platform-container" },
+      }),
+      describeBackends: () => [],
+      attachedBackends: () => [{ kind: "platform-container" }],
+    },
+  });
+  guest.computer.beginWorkspaceSave = () => f.fleet.beginWorkspaceSave();
+  await guest.computer.save();
+  held = Promise.withResolvers();
+  guest.guestWrite("/workspace/terminal.txt", "typed before Stop");
+  const saving = guest.computer.save();
+  await settle(40);
+  const stopping = f.fleet.stopHostedComputer();
+  try {
+    await settle(40);
+    assert.equal(f.fleet.hasPendingCommands(), false);
+    assert.equal(f.fleet.hasPendingOperations, true);
+    assert.deepEqual(
+      f.destroyed,
+      [],
+      "Stop cannot cut the save it needs before destroying",
+    );
+    held.resolve();
+    held = undefined;
+    await saving;
+    assert.deepEqual(await stopping, { state: "sleeping" });
+    assert.equal(
+      await new Response(
+        await guest.workspace.fs.readFile("/workspace/terminal.txt"),
+      ).text(),
+      "typed before Stop",
+    );
+    assert.equal(f.fleet.hasPendingOperations, false);
+  } finally {
+    held?.resolve();
+    await Promise.allSettled([saving, stopping]);
+    f.database.close();
+  }
+});
+
+test("owner Stop cancels a waiting Start while a held save keeps its shared Workspace open", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const entered = Promise.withResolvers();
+  let signal;
+  let closes = 0;
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: false,
+    backend: {
+      workspace: () => ({
+        push: (_id, options) => {
+          signal = options.signal;
+          entered.resolve();
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+          });
+        },
+        check: async () => undefined,
+        close: async () => {
+          closes++;
+        },
+      }),
+      requireHostedRoute: () => ({
+        id: "container",
+        backing: { kind: "platform-container" },
+      }),
+      describeBackends: () => [],
+      attachedBackends: () => [{ kind: "platform-container" }],
+    },
+  });
+  const saving = f.fleet.beginWorkspaceSave();
+  const starting = f.fleet
+    .startHostedComputer((_backing, run) => run())
+    .catch((cause) => cause);
+  try {
+    await entered.promise;
+    assert.deepEqual(await f.fleet.stopHostedComputer(), { state: "sleeping" });
+    assert.equal(signal.aborted, true);
+    assert.equal((await starting).name, "ComputerStartCancelledError");
+    assert.equal(f.fleet.hasPendingOperations, true);
+    assert.equal(
+      closes,
+      0,
+      "cancelling Start must not close another save's Workspace",
+    );
+    assert.equal(f.destroyed.length, 1);
+  } finally {
+    saving[Symbol.dispose]();
+    await starting;
+    f.database.close();
+  }
+});
+
+test("an open terminal with frozen sync never turns repeated saves into running commands", async (t) => {
+  const { FleetLifecycle } = await import("../dist/fleet/index.js");
+  const guest = await stuckStartingGuest(t);
+  guest.connect();
+  guest.releaseAll();
+  const f = idleFleet(t, FleetLifecycle, {
+    vm: false,
+    backend: {
+      workspace: () => guest.workspace,
+      requireHostedRoute: () => ({
+        id: "container",
+        backing: { kind: "platform-container" },
+      }),
+      describeBackends: () => [],
+      attachedBackends: () => [{ kind: "platform-container" }],
+    },
+  });
+  guest.computer.beginWorkspaceSave = () => f.fleet.beginWorkspaceSave();
+  await guest.computer.save();
+  guest.freeze();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const terminal = guest.computer.terminalAttached(
+    { kind: "platform-container" },
+    () => "r1",
+  );
+  let savingSeconds = 0;
+  try {
+    for (let second = 0; second < 65; second++) {
+      terminal.traffic();
+      f.clock.now += 1_000;
+      t.mock.timers.tick(1_000);
+      await settle(5);
+      if (f.fleet.hasPendingOperations) savingSeconds++;
+      assert.equal(f.fleet.hasPendingCommands(), false);
+    }
+    assert.ok(
+      savingSeconds > 50,
+      "the real TerminalSync must have repeatedly saved the frozen guest",
+    );
+  } finally {
+    terminal.detach();
+    await guest.workspace.close();
+    for (let turn = 0; turn < 3; turn++) {
+      f.clock.now += 30_000;
+      t.mock.timers.tick(30_000);
+      await settle(20);
+    }
+    assert.equal(f.fleet.hasPendingOperations, false);
     f.database.close();
   }
 });

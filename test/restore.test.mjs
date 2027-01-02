@@ -1,4 +1,4 @@
-/* global Response, AbortController, setTimeout */
+/* global Request, Response, ReadableStream, AbortController, setTimeout */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { before, test } from "node:test";
@@ -10,11 +10,235 @@ import {
   storeBytes,
 } from "./guest-workspace.fixture.mjs";
 
-const { emptyGuest, ready } = guestWorkspaceFixture();
+const { emptyGuest, ready } = guestWorkspaceFixture({
+  extraExports:
+    'export { SystemTrustContainerBackend } from "./dist/container-system-trust.js";\n' +
+    'export { CloudflareContainerBackend } from "@fungi.computer/cloudflare-computer/backends/container";\n',
+});
 let RuntimeRecovery, PendingPulls, ComputerRuntimeUsage, unpaidEndReason;
 before(async () => {
   ({ RuntimeRecovery, PendingPulls, ComputerRuntimeUsage, unpaidEndReason } =
     await ready());
+});
+
+test("our wait for a backend that never connects ends; its late answer cannot run the abandoned push", async (t) => {
+  const f = await emptyGuest(t);
+  f.releaseAll();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const waiting = assert.rejects(f.workspace.push("container"), {
+    name: "NoAnswerError",
+  });
+  await settle();
+  t.mock.timers.tick(120_000);
+  await waiting;
+  f.connect();
+  await settle();
+  assert.throws(() => f.guestText("/workspace/AGENTS.md"), { code: "ENOENT" });
+  await f.workspace.push("container");
+  assert.equal(f.guestText("/workspace/AGENTS.md"), instructions);
+});
+
+test("closing the Workspace ends a frozen pull and its queue; neither can reconnect afterwards", async (t) => {
+  const f = await emptyGuest(t);
+  f.connect();
+  f.releaseAll();
+  await f.workspace.push("container");
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const syncWaits = () =>
+    timers.mock.calls.filter((call) => call.arguments[1] === 120_000).length;
+  f.freeze();
+  const first = f.workspace.pull("container").catch((cause) => cause);
+  await settle();
+  const queued = f.workspace.pull("container").catch((cause) => cause);
+  await f.workspace.close();
+  for (const outcome of await Promise.all([first, queued]))
+    assert.match(outcome.message, /Workspace connection closed/u);
+  const beforeLateProgress = syncWaits();
+  f.resume();
+  await settle();
+  assert.equal(
+    syncWaits(),
+    beforeLateProgress,
+    "late progress must not re-arm a closed sync",
+  );
+  assert.equal(f.connections(), 1);
+  assert.equal(f.guestText("/workspace/AGENTS.md"), instructions);
+});
+
+for (const outcome of ["cancelled", "replaced"]) {
+  test(`a ${outcome} guest check cannot change another runtime's liveness`, async (t) => {
+    let held = false;
+    const entered = Promise.withResolvers();
+    const answer = Promise.withResolvers();
+    const f = await emptyGuest(t, {
+      watermarks: async () => {
+        if (!held) return;
+        entered.resolve();
+        await answer.promise;
+      },
+    });
+    f.connect();
+    f.releaseAll();
+    await f.workspace.push("container");
+    const recovery = new RuntimeRecovery(f.storage);
+    recovery.started({
+      backing: { kind: "platform-container" },
+      runtimeId: "r1",
+    });
+    held = true;
+    const controller = new AbortController();
+    const checking = f.computer.check({ signal: controller.signal });
+    await entered.promise;
+    if (outcome === "cancelled") {
+      const stopped = new Error("owner stopped");
+      controller.abort(stopped);
+      await assert.rejects(checking, stopped);
+      assert.equal(
+        await f.storage.get("computer:unresponsive:container"),
+        undefined,
+      );
+      answer.resolve();
+    } else {
+      recovery.started({
+        backing: { kind: "platform-container" },
+        runtimeId: "r2",
+      });
+      await f.storage.put("computer:unresponsive:container", "r2");
+      answer.resolve();
+      await checking;
+      assert.equal(
+        await f.storage.get("computer:unresponsive:container"),
+        "r2",
+      );
+    }
+  });
+}
+
+for (const stage of ["spawn", "events"]) {
+  test(`our command readiness wait ends when ${stage} never answers, without replay or file loss`, async (t) => {
+    let calls = 0;
+    const f = await emptyGuest(t, {
+      shell: {
+        exec: () => {
+          calls++;
+          return stage === "spawn"
+            ? new Promise(() => undefined)
+            : Promise.resolve({ id: "quiet", events: new ReadableStream() });
+        },
+      },
+    });
+    f.connect();
+    f.releaseAll();
+    await f.workspace.push("container");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const waiting = assert.rejects(
+      f.workspace.runtime
+        .exec("true", { backend: "container", timeoutMs: 10_000 })
+        .then((handle) => handle.result()),
+      /Your Computer does not answer/u,
+    );
+    await settle();
+    t.mock.timers.tick(30_000);
+    await waiting;
+    assert.equal(calls, 1, "an uncertain command must not be replayed");
+    assert.equal(f.guestText("/workspace/AGENTS.md"), instructions);
+  });
+}
+
+for (const stage of ["spawn", "events", "dispose"]) {
+  test(`intercepted HTTPS trust setup ends when its ${stage} call never answers`, async (t) => {
+    const {
+      SystemTrustContainerBackend,
+      CloudflareContainerBackend,
+      answerWithin,
+    } = await ready();
+    const closed = [];
+    t.mock.method(
+      CloudflareContainerBackend.prototype,
+      "connect",
+      async () => ({
+        close: async () => {
+          closed.push(true);
+        },
+        rpc: {
+          shell: {
+            exec: () =>
+              stage === "spawn"
+                ? new Promise(() => undefined)
+                : Promise.resolve({
+                    id: "trust",
+                    events: new ReadableStream({
+                      start(controller) {
+                        if (stage === "events") return;
+                        controller.enqueue({ name: "exit", code: 0 });
+                        controller.close();
+                      },
+                    }),
+                  }),
+            disposeExec: () =>
+              stage === "dispose"
+                ? new Promise(() => undefined)
+                : Promise.resolve(),
+          },
+        },
+      }),
+    );
+    const backend = new SystemTrustContainerBackend(
+      {
+        answerWithin,
+        container: () => undefined,
+        workspace: { binding: "proof", id: "proof" },
+        egress: { mode: "http-gateway" },
+      },
+      { delete: async () => undefined },
+    );
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const waiting = assert.rejects(
+      backend.connect(),
+      /Your Computer does not answer/u,
+    );
+    await settle();
+    t.mock.timers.tick(30_000);
+    await waiting;
+    assert.deepEqual(closed, [true]);
+  });
+}
+
+test("SSH's platform upgrade answer ends on our side after successful command readiness", async (t) => {
+  const entered = Promise.withResolvers();
+  const f = await emptyGuest(t, {
+    portFetch: () => {
+      entered.resolve();
+      return new Promise(() => undefined);
+    },
+    shell: {
+      exec: async () => ({
+        id: "ssh-ready",
+        events: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ name: "exit", code: 0 });
+            controller.close();
+          },
+        }),
+      }),
+    },
+  });
+  f.connect();
+  f.releaseAll();
+  await f.workspace.push("container");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const upgrade = f.computer.sshAfterAcceptance(
+    new Request("https://computer.test/ssh", {
+      headers: { Upgrade: "websocket" },
+    }),
+    () => undefined,
+  );
+  await entered.promise;
+  t.mock.timers.tick(30_000);
+  const response = await upgrade;
+  assert.equal(response.status, 502);
+  assert.match((await response.json()).error, /Your Computer does not answer/u);
+  assert.equal(f.guestText("/workspace/AGENTS.md"), instructions);
 });
 
 test("a failed pull leaves an ordinary read as before: the saved file, and no such file for an unseen one", async (t) => {
@@ -367,6 +591,9 @@ test("a showing read with no saved version says the Computer cannot be reached",
 });
 
 test("a showing read with no saved version during a restore says the Computer is waking", async (t) => {
+  // Start the fake clock before the read starts its background restore, so
+  // closing it never hands a real timer to the mock clock's clearTimeout.
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
   const f = await emptyGuest(t);
   f.connect();
   f.releaseAll();
@@ -377,7 +604,6 @@ test("a showing read with no saved version during a restore says the Computer is
     await text(await f.computer.read("/workspace/AGENTS.md")),
     instructions,
   );
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
   const refused = assert.rejects(
     f.computer.display("/workspace/not-saved.png"),
     { message: "Your Computer is waking. Try again in a moment." },
@@ -1214,8 +1440,7 @@ function containerHost(f, healthy, discard) {
 }
 
 for (const [when, discard] of [
-  // Healthy and gone between the Restart's look and its discard: nothing saved.
-  ["had already exited", async () => true],
+  ["was acknowledged without ending", async () => true],
   [
     "failed",
     async () => {
@@ -1232,11 +1457,98 @@ for (const [when, discard] of [
     await f.storage.put("computer:unresponsive:container", "r1");
     containerHost(f, false, discard);
     await f.computer.restart(restartGrant(), "r1", {}).catch((cause) => {
-      assert.equal(cause.message, "save failed");
+      assert.equal(
+        cause.message,
+        when === "failed"
+          ? "save failed"
+          : "Restart did not end the old Computer. It has not been replaced.",
+      );
     });
     f.computer.containerRunning = async () => false;
     await refusesEnded(f);
   });
+
+for (const result of [
+  "ended",
+  "acknowledged-only",
+  "identity-unknown",
+  "answer-lost",
+]) {
+  test(`confirmed unsaved Restart reaches the VM host without a guest answer: ${result}`, async (t) => {
+    let guestCalls = 0;
+    const f = await emptyGuest(t, {
+      watermarks: () => {
+        guestCalls++;
+        return new Promise(() => undefined);
+      },
+    });
+    const backing = { kind: "on-box-vm", hostId: "lab" };
+    const recovery = new RuntimeRecovery(f.storage);
+    recovery.started({ backing, runtimeId: "r1" });
+    recovery.refuseRestart(backing, "r1");
+    await f.storage.put("computer:unresponsive:vm-lab", "r1");
+    f.computer.attachedBackends = () => [backing];
+    let running = true;
+    let hostStops = 0;
+    const state = async () => ({
+      running,
+      runtimeId:
+        running && !(result === "identity-unknown" && hostStops > 0)
+          ? "r1"
+          : null,
+      healthy: true,
+    });
+    f.computer.onBoxVmHost = () => ({
+      state,
+      status: state,
+      discardForRestart: async (id, beforeStop) => {
+        assert.equal(id, "r1");
+        beforeStop();
+        hostStops++;
+        if (result === "acknowledged-only" || result === "identity-unknown")
+          return true;
+        running = false;
+        if (result === "answer-lost") throw new Error("host answer lost");
+        return true;
+      },
+    });
+    if (result === "identity-unknown")
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+    const restart = f.computer.restart(restartGrant(), "r1", {
+      withoutSaving: true,
+    });
+    if (result === "identity-unknown") {
+      const refused = assert.rejects(restart, { name: "NoAnswerError" });
+      await settle();
+      t.mock.timers.tick(60_000);
+      await refused;
+      assert.equal(running, true);
+    } else if (result === "acknowledged-only") {
+      await assert.rejects(restart, {
+        name: "ComputerRestartNotEndedError",
+        message:
+          "Restart did not end the old Computer. It has not been replaced.",
+      });
+      assert.equal(running, true);
+    } else {
+      assert.equal(await restart, true);
+      assert.equal(running, false);
+    }
+    assert.equal(hostStops, 1);
+    assert.equal(
+      guestCalls,
+      0,
+      "giving up unsaved changes cannot wait on the guest",
+    );
+    assert.equal(
+      await new Response(
+        await f.workspace.fs.readFile("/workspace/AGENTS.md"),
+      ).text(),
+      instructions,
+      "the owner's saved files remain",
+    );
+  });
+}
 
 for (const [when, healthy, options] of [
   ["saved its files", true, {}],
@@ -1266,3 +1578,147 @@ test("the publication lookup stays off the ordinary list input", async (t) => {
     f.computer.call("list", { path: "/workspace", entry: "site" }),
   );
 });
+
+test("owner Restart waits for an unnamed VM boot before confirming the old runtime ended", async (t) => {
+  const f = await emptyGuest(t);
+  const backing = { kind: "on-box-vm", hostId: "lab" };
+  const recovery = new RuntimeRecovery(f.storage);
+  recovery.started({ backing, runtimeId: "r1" });
+  recovery.refuseRestart(backing, "r1");
+  await f.storage.put("computer:unresponsive:vm-lab", "r1");
+  f.computer.attachedBackends = () => [backing];
+  let discarded = false;
+  let named = false;
+  let settled = false;
+  const state = async () => ({
+    running: true,
+    runtimeId: discarded ? (named ? "r2" : null) : "r1",
+    healthy: true,
+  });
+  f.computer.onBoxVmHost = () => ({
+    state,
+    status: state,
+    discardForRestart: async (id, beforeStop) => {
+      assert.equal(id, "r1");
+      beforeStop();
+      discarded = true;
+      return true;
+    },
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const result = f.computer
+    .restart(restartGrant(), "r1", { withoutSaving: true })
+    .then(
+      (value) => {
+        settled = true;
+        return { value };
+      },
+      (cause) => {
+        settled = true;
+        return { cause };
+      },
+    );
+  try {
+    await settle();
+    assert.equal(discarded, true);
+    assert.equal(
+      settled,
+      false,
+      "an unnamed live boot is not a failed Restart",
+    );
+    named = true;
+    t.mock.timers.tick(100);
+    await settle();
+    assert.deepEqual(await result, { value: true });
+  } finally {
+    named = true;
+    t.mock.timers.tick(60_000);
+    await result;
+  }
+});
+
+for (const outcome of ["moving", "stalled"]) {
+  test(
+    "ordinary Restart waits for a " +
+      outcome +
+      " terminal save only under the existing save deadline",
+    async (t) => {
+      let held;
+      const f = await emptyGuest(t, { scan: () => held?.promise });
+      f.connect();
+      f.releaseAll();
+      await f.computer.save();
+      const recovery = new RuntimeRecovery(f.storage);
+      recovery.started({ backing: container, runtimeId: "r1" });
+      await f.storage.put("computer:unresponsive:container", "r1");
+      let now = Date.now();
+      t.mock.method(Date, "now", () => now);
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      held = Promise.withResolvers();
+      f.guestWrite("/workspace/terminal.txt", "typed before Restart");
+      const saving = f.computer.save().then(
+        () => "saved",
+        (cause) => cause,
+      );
+      await settle(40);
+      let destroyed = 0;
+      containerHost(f, true, async (host, ended) => {
+        const checkpoint = await host.saveWorkspace("r1");
+        try {
+          checkpoint.assertHeld();
+          destroyed++;
+          ended();
+          return true;
+        } finally {
+          checkpoint[Symbol.dispose]();
+        }
+      });
+      let answered = false;
+      const restart = f.computer.restart(restartGrant(), "r1").then(
+        (value) => {
+          answered = true;
+          return value;
+        },
+        (cause) => {
+          answered = true;
+          return cause;
+        },
+      );
+      try {
+        await settle(40);
+        assert.equal(answered, false);
+        assert.equal(destroyed, 0);
+        now += outcome === "moving" ? 20_000 : 30_000;
+        t.mock.timers.tick(outcome === "moving" ? 20_000 : 30_000);
+        await settle(40);
+        if (outcome === "moving") {
+          assert.equal(answered, false);
+          held.resolve();
+          held = undefined;
+          assert.equal(await saving, "saved");
+          assert.equal(await restart, true);
+          assert.equal(
+            await new Response(
+              await f.workspace.fs.readFile("/workspace/terminal.txt"),
+            ).text(),
+            "typed before Restart",
+          );
+        } else {
+          assert.equal((await saving).name, "WorkspaceSaveTimedOutError");
+          assert.equal((await restart).name, "ComputerRestartSaveFailedError");
+          assert.equal(destroyed, 0);
+          assert.equal(
+            await f.computer.restart(restartGrant(), "r1", {
+              withoutSaving: true,
+            }),
+            true,
+          );
+        }
+        assert.equal(destroyed, 1);
+      } finally {
+        held?.resolve();
+        await Promise.allSettled([saving, restart]);
+      }
+    },
+  );
+}

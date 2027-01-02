@@ -4,6 +4,7 @@ import {
   guestDaemonSignalSource,
 } from "./guest-daemon-signal.js";
 import { z } from "zod";
+import { answerWithin } from "@fungi.computer/cairn/deadline";
 import { computerCreateEnvironmentSchema } from "../src/create-environment.js";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
@@ -1387,6 +1388,7 @@ export class ComputerDO extends NativeComputerDO {
             `Could not write the proof guest's startup file (${String(written.exitCode)}): ${new TextDecoder().decode(written.stderr).trim()}`,
           );
         const backend = new CloudflareContainerBackend({
+          answerWithin,
           container: () => ({
             getWorkspaceContainer: () => this.getWorkspaceContainer(),
           }),

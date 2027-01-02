@@ -1,10 +1,14 @@
-import { saveTwice, stopRecordedVm } from "./saved-vm-stop.js";
+import {
+  ComputerRestartNotEndedError,
+  saveTwice,
+  stopRecordedVm,
+} from "./saved-vm-stop.js";
 import {
   DisplayFileReadPulls,
   NoSavedVersionError,
   readSavedFile,
 } from "./plain-file-read.js";
-import { NoAnswerError } from "@fungi.computer/cairn/deadline";
+import { answerWithin, NoAnswerError } from "@fungi.computer/cairn/deadline";
 import {
   computerNotePrefix,
   computerUnsavedCountSentence,
@@ -235,6 +239,7 @@ import {
   reconnectWhilePaused,
 } from "./container-policy.js";
 import {
+  readNamedVmState,
   OnBoxVmContainerHost,
   OnBoxVmHostUnregisteredError,
   onBoxVmPlacement,
@@ -951,6 +956,11 @@ class ContainerComputer extends ContainerComputerBase {
     return this.#runtimeIds.get(attachedBackendId(backing));
   }
 
+  /** Hosts with Fleet count this lifetime alongside their shared Workspace work. */
+  protected beginWorkspaceSave(): Disposable | undefined {
+    return undefined;
+  }
+
   /**
    * Save live terminal edits without booting a stopped backend. A guest that
    * fails to store some files still saves the others, but the save has failed:
@@ -983,6 +993,7 @@ class ContainerComputer extends ContainerComputerBase {
       planned?: true | undefined;
     }> = {},
   ): Promise<WorkspaceWriteBarrier | void> {
+    let operation = this.beginWorkspaceSave();
     const id = attachedBackendId(backing);
     // Fleet retains the platform generation across DO reconstruction; the
     // in-memory start callback alone cannot identify an already-running VM.
@@ -994,7 +1005,7 @@ class ContainerComputer extends ContainerComputerBase {
       // one total bound, however much is moving.
       const progressedAt = () =>
         planned === true ? 0 : this.workspace().syncProgressedAt(id);
-      return await withWorkspaceSaveDeadline(
+      await withWorkspaceSaveDeadline(
         progressedAt,
         async (signal, deadlineAt) => {
           const current = await this.runningRuntime(backing);
@@ -1054,11 +1065,31 @@ class ContainerComputer extends ContainerComputerBase {
           return writeBarrier;
         },
       );
+      if (writeBarrier !== undefined && operation !== undefined) {
+        // A returned checkpoint owns the save scope until its host releases it.
+        const held = writeBarrier;
+        const counted = operation;
+        writeBarrier = {
+          assertHeld: () => {
+            held.assertHeld();
+          },
+          [Symbol.dispose]() {
+            try {
+              held[Symbol.dispose]();
+            } finally {
+              counted[Symbol.dispose]();
+            }
+          },
+        };
+        operation = undefined;
+      }
+      return writeBarrier;
     } catch (cause) {
       writeBarrier?.[Symbol.dispose]();
       throw cause;
     } finally {
       releaseLease?.();
+      operation?.[Symbol.dispose]();
     }
   }
 
@@ -1158,6 +1189,7 @@ class ContainerComputer extends ContainerComputerBase {
   #containerBackend(backing: HostedBacking): SystemTrustContainerBackend {
     return new SystemTrustContainerBackend(
       {
+        answerWithin,
         id: attachedBackendId(backing),
         container: () => ({
           getWorkspaceContainer: () => this.hostedContainerHost(backing),
@@ -1314,6 +1346,7 @@ class ContainerComputer extends ContainerComputerBase {
       key,
       containers,
       workspace: new Workspace({
+        answerWithin,
         storage: {
           sql: {
             exec: <Row extends object>(query: string, ...bindings: unknown[]) =>
@@ -1605,6 +1638,29 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     );
   }
 
+  /** Persist protocol liveness for owner controls, including across eviction. */
+  protected async checkWorkspace(
+    backendId: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<void> {
+    const runtimeId = new RuntimeRecovery(this.state.storage).startedRuntimeId(
+      backendId,
+    );
+    const key = "computer:unresponsive:" + backendId;
+    const sameRuntime = () =>
+      runtimeId !== undefined &&
+      new RuntimeRecovery(this.state.storage).startedRuntimeId(backendId) ===
+        runtimeId;
+    try {
+      await this.workspace().check(backendId, options);
+    } catch (cause) {
+      if (!options.signal?.aborted && sameRuntime())
+        await this.state.storage.put(key, runtimeId);
+      throw cause;
+    }
+    if (sameRuntime()) await this.state.storage.delete(key);
+  }
+
   /**
    * Save before the admitted owner restarts the exact generation they
    * confirmed. `withoutSaving` gives up its changes since the last save, and is
@@ -1698,7 +1754,13 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
             kind: "vm" as const,
             value: this.onBoxVmHost(route.backing.hostId),
           };
-    const current = await host.value.status();
+    let current = await host.value.status();
+    if (host.kind === "vm" && current.running && current.runtimeId === null) {
+      const named = await readNamedVmState((signal) =>
+        host.value.state(signal),
+      );
+      current = { ...named, healthy: named.running && named.healthy !== false };
+    }
     if (
       !current.running &&
       (current.runtimeId === runtimeId ||
@@ -1723,7 +1785,13 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       if (!(await host.value.discardForRestart(runtimeId))) return false;
       // An exited runtime keeps its identity and was asked for nothing. Read
       // afterwards: it may have become healthy, or ended, since the look above.
-      if ((await host.value.status()).runtimeId !== runtimeId)
+      const afterStop = await host.value.status();
+      if (
+        afterStop.running &&
+        (afterStop.runtimeId === null || afterStop.runtimeId === runtimeId)
+      )
+        throw new ComputerRestartNotEndedError(runtimeId);
+      if (afterStop.runtimeId !== runtimeId)
         recovery.recordStop(
           route.backing,
           runtimeId,
@@ -1734,7 +1802,8 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     } else {
       // The guest kernel cannot pause writes, so a VM saves like any other
       // planned stop: twice, then a stop fenced to this runtime.
-      if (current.healthy && !withoutSaving)
+      if (current.healthy && !withoutSaving) {
+        const operation = this.beginWorkspaceSave();
         try {
           await saveTwice(
             () =>
@@ -1749,7 +1818,10 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
           const now = await host.value.status();
           if (now.running && now.runtimeId !== runtimeId) return false;
           throw refused(cause);
+        } finally {
+          operation?.[Symbol.dispose]();
         }
+      }
       if (current.healthy && !withoutSaving)
         await requireAgreedLoss(
           recovery,
@@ -1801,6 +1873,11 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       cause instanceof Error && cause.name === "ComputerSaveFailedError"
         ? cause.cause
         : cause;
+    if (error instanceof NoAnswerError && error.service === "Your Computer")
+      return {
+        error: "computer_unresponsive" as const,
+        message: error.message,
+      };
     const failure = z
       .object({
         code: z.literal("computer_unresponsive"),
@@ -3940,7 +4017,12 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
       console.error("Computer runtime operation failed", cause);
 
       return Response.json(
-        { error: "Computer container is unavailable" },
+        {
+          error:
+            cause instanceof NoAnswerError
+              ? "Your Computer does not answer. Saved files are safe; unsaved changes have not been discarded."
+              : "Computer container is unavailable",
+        },
         { status: 502 },
       );
     }
@@ -3951,17 +4033,35 @@ export class ComputerDO extends ContainerComputer implements ComputerFilesRpc {
     try {
       const url = await target();
       // A person's terminal is attached; a preview or App socket is not.
-      const response = await this.withTerminalResponse(hosted.backing, () =>
-        this.hostedContainerHost(hosted.backing)
-          .port(computerTerminalPort)
-          .fetch(new Request(url, request)),
+      const port = this.hostedContainerHost(hosted.backing).port(
+        computerTerminalPort,
       );
+      const upgrade = new Request(url, request);
+      const response = await this.withTerminalResponse(hosted.backing, () => {
+        // The VM port already owns its response limit. The platform port has
+        // none; bound its upgrade answer, never the live terminal afterwards.
+        if (hosted.backing.kind === "on-box-vm") return port.fetch(upgrade);
+        return answerWithin(
+          {
+            service: "Your Computer",
+            ms: 30_000,
+            signal: request.signal,
+            note: "Your Computer does not answer. Saved files are safe; unsaved changes have not been discarded.",
+          },
+          (signal) => port.fetch(new Request(upgrade, { signal })),
+        );
+      });
       return response;
     } catch (cause) {
       console.error("Computer runtime operation failed", cause);
 
       return Response.json(
-        { error: "Failed to reach the Computer terminal service" },
+        {
+          error:
+            cause instanceof NoAnswerError
+              ? "Your Computer does not answer. Saved files are safe; unsaved changes have not been discarded."
+              : "Failed to reach the Computer terminal service",
+        },
         { status: 502 },
       );
     }

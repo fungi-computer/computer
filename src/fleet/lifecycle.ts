@@ -244,7 +244,11 @@ export type FleetLifecyclePorts = Readonly<{
       push: (id: string) => Promise<number>;
       pull: (id: string) => Promise<object>;
     }>;
-    workspace: () => { push: (id: string) => Promise<number> };
+    workspace: () => {
+      push: (id: string, options?: { signal?: AbortSignal }) => Promise<number>;
+      check: (id: string, options?: { signal?: AbortSignal }) => Promise<void>;
+      close: () => Promise<void>;
+    };
     syncRecycledWorkspace: (
       backing: HostedBacking,
       runtimeId?: string,
@@ -491,7 +495,10 @@ export class FleetLifecycle {
   readonly usage: ComputerRuntimeUsage;
   readonly #watchMs: number;
   readonly #wakes: DurableWakes;
-  #hostedOperations = 0;
+  /** Live work scopes; a save fences close but is not guest activity. */
+  readonly #hostedOperations = new Set<
+    Readonly<{ kind: "work" | "start" | "save" }>
+  >();
   /** When the last `run` call ended; socket traffic never moves it. */
   #operationEndedAt = 0;
   /** Calls and connections open now; `endHostedWork` ends them all at once. */
@@ -528,9 +535,44 @@ export class FleetLifecycle {
     this.#watchMs = runtimeWatchSchema.parse(ports.runtimeWatchMs ?? 60_000);
     this.usage = new ComputerRuntimeUsage(ports.storage.sql, this.#watchMs);
   }
-  /** A successful stop cannot race an admitted boot or in-flight operation. */
+  /** Work that still owns the shared Workspace, including saves. */
   get hasPendingOperations(): boolean {
-    return this.#hostedOperations > 0 || this.#startingHosted > 0;
+    return this.#hostedOperations.size > 0 || this.#startingHosted > 0;
+  }
+  /** Erasure ends starts/commands, but may abandon a hung save under its own policy. */
+  get hasPendingRuntimeWork(): boolean {
+    return this.hasRuntimeWork || this.#startingHosted > 0;
+  }
+  hasPendingCommands(): boolean {
+    return [...this.#hostedOperations].some(
+      (operation) => operation.kind === "work",
+    );
+  }
+  private get hasRuntimeWork(): boolean {
+    return [...this.#hostedOperations].some(
+      (operation) => operation.kind !== "save",
+    );
+  }
+  /** Keep a save's shared Workspace alive, without billing its own traffic. */
+  beginWorkspaceSave(): Disposable {
+    const operation = { kind: "save" as const };
+    this.#hostedOperations.add(operation);
+    return {
+      [Symbol.dispose]: () => {
+        this.#hostedOperations.delete(operation);
+      },
+    };
+  }
+  private async saveTwice(
+    save: () => Promise<void>,
+    check: () => void,
+  ): Promise<void> {
+    const operation = this.beginWorkspaceSave();
+    try {
+      await saveTwice(save, check);
+    } finally {
+      operation[Symbol.dispose]();
+    }
   }
   takeFacts(): FleetLifecycleFact[] {
     const facts = this.#facts;
@@ -541,10 +583,36 @@ export class FleetLifecycle {
     this.#facts.push({ kind: "diagnostic", event, code, cause });
   }
   /** Keep pending starts visible while the host obtains admission and capacity. */
-  private beginHostedStart(): () => void {
+  readonly #starts = new Set<{
+    controller: AbortController;
+    done: Promise<void>;
+  }>();
+
+  cancelStarting(): Promise<void> | undefined {
+    const starts = [...this.#starts];
+    if (starts.length === 0) return undefined;
+    for (const start of starts)
+      start.controller.abort(new ComputerStartCancelledError());
+    return Promise.all(starts.map((start) => start.done)).then(() => {
+      // A busy refusal must not close another command's shared transport.
+      // With no remaining work, fence the abandoned Start's late connection.
+      if (this.hasPendingOperations) return;
+      return this.ports.backend.workspace().close();
+    });
+  }
+
+  private beginHostedStart() {
+    const finished = Promise.withResolvers<undefined>();
+    const start = { controller: new AbortController(), done: finished.promise };
+    this.#starts.add(start);
     this.#startingHosted++;
-    return () => {
-      this.#startingHosted--;
+    return {
+      signal: start.controller.signal,
+      finish: () => {
+        this.#startingHosted--;
+        this.#starts.delete(start);
+        finished.resolve(undefined);
+      },
     };
   }
 
@@ -555,11 +623,14 @@ export class FleetLifecycle {
       run: () => Promise<void>,
     ) => Promise<void>,
   ) {
+    while (this.inRuntimeMaintenance) await this.awaitRuntimeMaintenance();
     const hosted = this.ports.backend.requireHostedRoute();
-    const finish = this.beginHostedStart();
+    const { signal, finish } = this.beginHostedStart();
     try {
       await admitted(hosted.backing, async () => {
-        await this.ports.backend.workspace().push(hosted.id);
+        signal.throwIfAborted();
+        await this.ports.backend.workspace().push(hosted.id, { signal });
+        await this.ports.backend.workspace().check(hosted.id, { signal });
       });
       if (!(await this.ports.backend.containerRunning(hosted.backing)))
         throw new ComputerStartDisconnectedError();
@@ -573,7 +644,7 @@ export class FleetLifecycle {
    * The owner's Stop: bring the runtime's workspace changes back into the
    * durable workspace, then end the hosted runtime. Durable files survive, the
    * Computer reads as sleeping, and the next start pushes them back. A Computer
-   * with a boot or operation in flight is refused rather than cut off. Files the
+   * with a running command is refused; a waiting Start is cancelled. Files the
    * save left behind throw `ComputerLosesFilesError` until the owner's `agreed`
    * answer confirms losing exactly those of exactly this runtime. An answer for
    * an earlier runtime is `outdated`: it never stops the one that replaced it.
@@ -581,8 +652,24 @@ export class FleetLifecycle {
   async stopHostedComputer(
     request: ComputerStopRequest = {},
   ): Promise<{ state: "sleeping" } | { error: "busy" | "outdated" }> {
+    if (this.hasPendingCommands()) return { error: "busy" };
     while (this.inRuntimeMaintenance) await this.awaitRuntimeMaintenance();
-    if (this.hasPendingOperations) return { error: "busy" };
+    if (this.hasPendingCommands()) return { error: "busy" };
+    const ended = Promise.withResolvers<undefined>();
+    this.#stopping = ended.promise;
+    try {
+      return await this.performOwnerStop(request);
+    } finally {
+      this.#stopping = undefined;
+      ended.resolve(undefined);
+    }
+  }
+
+  private async performOwnerStop(
+    request: ComputerStopRequest,
+  ): Promise<{ state: "sleeping" } | { error: "outdated" }> {
+    const cancelling = this.cancelStarting();
+    if (cancelling !== undefined) await cancelling;
     const hosted = this.ports.backend.requireHostedRoute();
     this.usage.ensure();
     await this.recordOpenGuestActivity();
@@ -675,9 +762,19 @@ export class FleetLifecycle {
     grant: ComputerGrant,
     backing: HostedBacking,
     run: () => Promise<T>,
+    kind: "work" | "start" = "work",
   ): Promise<T> {
     const token = this.usage.slotToken();
-    while (this.inRuntimeMaintenance) await this.awaitRuntimeMaintenance();
+    while (this.inRuntimeMaintenance) {
+      // An old Start must reach its abort even when Stop owns maintenance and
+      // is waiting for that Start to finish. New starts wait before admission.
+      if (
+        kind === "start" &&
+        [...this.#starts].some((start) => start.controller.signal.aborted)
+      )
+        break;
+      await this.awaitRuntimeMaintenance();
+    }
     if (
       checkComputerGrant(grant, {
         computerId: this.ports.computerId ?? "",
@@ -686,7 +783,8 @@ export class FleetLifecycle {
       }).kind !== "admitted"
     )
       throw new FleetGrantRefused();
-    this.#hostedOperations++;
+    const operation = { kind };
+    this.#hostedOperations.add(operation);
     try {
       this.usage.touchActivity(backing, Date.now());
       const result = await run();
@@ -695,15 +793,15 @@ export class FleetLifecycle {
       if (runtimeId !== undefined) recovery.stillRunning(backing, runtimeId);
       return result;
     } finally {
-      this.#hostedOperations--;
+      this.#hostedOperations.delete(operation);
       this.#operationEndedAt = Date.now();
       this.#lastHostedActivity = this.#operationEndedAt;
       this.usage.touchActivity(backing, this.#lastHostedActivity);
       if (backing.kind === "on-box-vm") {
-        if (this.#hostedOperations === 0 && !this.usage.hasOpen(backing))
+        if (!this.hasRuntimeWork && !this.usage.hasOpen(backing))
           this.#facts.push({ kind: "reservation.release", token });
       } else if (
-        this.#hostedOperations === 0 ||
+        !this.hasRuntimeWork ||
         this.ports.backend.state.container?.running
       ) {
         this.#facts.push({
@@ -815,7 +913,7 @@ export class FleetLifecycle {
    * in flight, or its owner opted into Keep awake. */
   private get awake(): boolean {
     return (
-      this.#hostedOperations > 0 ||
+      this.hasRuntimeWork ||
       this.#openSockets > 0 ||
       computerKeepAwake(this.ports.storage.sql)
     );
@@ -960,6 +1058,7 @@ export class FleetLifecycle {
     const input = saveAndStopSchema.parse(raw);
     if (this.#ending.size > 0) return "busy";
     while (this.inRuntimeMaintenance) await this.awaitRuntimeMaintenance();
+    const operation = this.beginWorkspaceSave();
     const stopping = this.performPlannedStop(input);
     // Waiting operations only need the end of this attempt, not its failure.
     this.#stopping = stopping.then(
@@ -970,6 +1069,7 @@ export class FleetLifecycle {
       return await stopping;
     } finally {
       this.#stopping = undefined;
+      operation[Symbol.dispose]();
     }
   }
 
@@ -1022,7 +1122,7 @@ export class FleetLifecycle {
       if (Date.now() >= input.deadlineAt) throw new PlannedStopExpiredError();
     };
     try {
-      await saveTwice(
+      await this.saveTwice(
         () => this.saveWorkspace(backing, runtimeId, { planned: true }),
         beforeDeadline,
       );
@@ -1068,7 +1168,7 @@ export class FleetLifecycle {
     now: number,
     guestActive: number | undefined,
   ): boolean {
-    if (this.#hostedOperations > 0 || this.runsCommand(runtimeId, backing, now))
+    if (this.hasRuntimeWork || this.runsCommand(runtimeId, backing, now))
       return true;
     const last =
       this.#openSockets > 0
@@ -1243,7 +1343,7 @@ export class FleetLifecycle {
     // Never connect to a sleeping runtime merely to stop it again.
     if (await this.runtimeUp(backing))
       try {
-        await saveTwice(
+        await this.saveTwice(
           () => this.saveWorkspace(backing, runtimeId),
           () => undefined,
         );
@@ -1410,7 +1510,12 @@ export class FleetLifecycle {
     if (exit?.runtimeId === runtimeId)
       return { running: false, exitedAt: Math.min(now, exit.exitedAt) };
     const state = await this.ports.backend.onBoxVmHost(backing.hostId).state();
-    if (state.running && state.runtimeId === runtimeId)
+    // An unnamed boot does not confirm that the metered runtime ended.
+    // Keep its observation open until the host identifies or ends the VM.
+    if (
+      state.running &&
+      (state.runtimeId === null || state.runtimeId === runtimeId)
+    )
       return { running: true, exitedAt: now };
     // A restarted host knows nothing of the VMs that ended with it. Nobody can
     // say when this one did, so it ended when it was last seen running: its Team
@@ -1494,11 +1599,7 @@ export class FleetLifecycle {
       this.usage.observe(row.runtimeId, observed);
     }
     if (erasing) runningBackings.push(...(await this.observeUnconfirmed()));
-    if (
-      open.length > 0 &&
-      this.#hostedOperations === 0 &&
-      runningBackings.length === 0
-    )
+    if (open.length > 0 && !this.hasRuntimeWork && runningBackings.length === 0)
       this.#facts.push({ kind: "reservation.release", token });
     return runningBackings;
   }
@@ -1695,26 +1796,35 @@ export class FleetLifecycle {
       planned?: true | undefined;
     }>,
   ): Promise<void> {
-    const failures = new SaveFailures(this.ports.storage);
-    const window = { from: 0, to: Number.POSITIVE_INFINITY };
-    if (runtimeId !== undefined) {
-      // Read the guest's clock before the save's own traffic moves it.
-      await this.recordGuestActivityBestEffort(runtimeId, backing, Date.now());
-      window.from = Date.now();
-      const windows = this.#saveWindows.get(runtimeId) ?? [];
-      this.#saveWindows.set(runtimeId, [...windows, window]);
-    }
+    const operation = this.beginWorkspaceSave();
     try {
-      await this.ports.backend
-        .syncRecycledWorkspace(backing, runtimeId, options)
-        .finally(() => {
-          window.to = Date.now() + saveTrailMs;
-        });
-    } catch (cause) {
-      if (runtimeId !== undefined) failures.failed(backing, runtimeId, cause);
-      throw cause;
+      const failures = new SaveFailures(this.ports.storage);
+      const window = { from: 0, to: Number.POSITIVE_INFINITY };
+      if (runtimeId !== undefined) {
+        // Read the guest's clock before the save's own traffic moves it.
+        await this.recordGuestActivityBestEffort(
+          runtimeId,
+          backing,
+          Date.now(),
+        );
+        window.from = Date.now();
+        const windows = this.#saveWindows.get(runtimeId) ?? [];
+        this.#saveWindows.set(runtimeId, [...windows, window]);
+      }
+      try {
+        await this.ports.backend
+          .syncRecycledWorkspace(backing, runtimeId, options)
+          .finally(() => {
+            window.to = Date.now() + saveTrailMs;
+          });
+      } catch (cause) {
+        if (runtimeId !== undefined) failures.failed(backing, runtimeId, cause);
+        throw cause;
+      }
+      failures.worked(backing);
+    } finally {
+      operation[Symbol.dispose]();
     }
-    failures.worked(backing);
   }
   /**
    * Running Computers that could not save for an hour, each at most once a day.
@@ -1744,7 +1854,7 @@ export class FleetLifecycle {
     try {
       await Promise.race([
         // The first copy may be hours old by its end; the second takes the rest.
-        saveTwice(
+        this.saveTwice(
           () => this.saveWorkspace(backing, runtimeId),
           () => {
             if (bound.passed) throw new PlannedStopExpiredError();
@@ -1904,5 +2014,12 @@ export class FleetLifecycle {
       this.diagnostic("computer_stop_outcome_unreadable", "stop", cause);
       return "unknown";
     }
+  }
+}
+
+export class ComputerStartCancelledError extends Error {
+  constructor() {
+    super("Start cancelled by the owner.");
+    this.name = "ComputerStartCancelledError";
   }
 }

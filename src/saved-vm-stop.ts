@@ -1,9 +1,19 @@
 import type { HostedBacking } from "./computer-backends.js";
-import type { OnBoxVmContainerHost } from "./on-box-vm.js";
+import { readNamedVmState, type OnBoxVmContainerHost } from "./on-box-vm.js";
 import type { RuntimeRecovery } from "./runtime-recovery.js";
 
 /** vmd's own exit words for a stop fenced to one runtime (`discard`). */
 const fencedStopReason = "owner restart";
+
+/** A host acknowledgement is not proof that the confirmed runtime ended. */
+export class ComputerRestartNotEndedError extends Error {
+  readonly code = "computer_unresponsive";
+  override readonly name = "ComputerRestartNotEndedError";
+
+  constructor(readonly runtimeId: string) {
+    super("Restart did not end the old Computer. It has not been replaced.");
+  }
+}
 
 /**
  * Save a guest that cannot pause its writes. The second, short save takes what
@@ -53,8 +63,9 @@ export async function stopRecordedVm(
     recovery.recordStop(backing, runtimeId, options.outcome, fencedStopReason);
   });
   const request = { sent: false };
+  let stopped: boolean;
   try {
-    const stopped = await host.discardForRestart(
+    stopped = await host.discardForRestart(
       runtimeId,
       () => {
         options.beforeStop();
@@ -62,22 +73,41 @@ export async function stopRecordedVm(
       },
       options.outcome === "never-healthy",
     );
-    if (stopped) return true;
   } catch (cause) {
     // The host may have stopped it and lost the answer: ask what is there.
     if (request.sent) {
       let current: Awaited<ReturnType<typeof host.state>>;
       try {
-        current = await host.state();
+        current = await readNamedVmState((signal) => host.state(signal));
       } catch (unreadable) {
         // Neither answer came: the record stands until the VM is seen running.
         recovery.stopUnanswered(backing);
         throw unreadable;
       }
-      if (!current.running || current.runtimeId !== runtimeId) return true;
+      if (
+        !current.running ||
+        (current.runtimeId !== null && current.runtimeId !== runtimeId)
+      )
+        return true;
     }
     keep();
     throw cause;
+  }
+  if (stopped) {
+    let current: Awaited<ReturnType<typeof host.state>>;
+    try {
+      current = await readNamedVmState((signal) => host.state(signal));
+    } catch (cause) {
+      recovery.stopUnanswered(backing);
+      throw cause;
+    }
+    if (
+      !current.running ||
+      (current.runtimeId !== null && current.runtimeId !== runtimeId)
+    )
+      return true;
+    keep();
+    throw new ComputerRestartNotEndedError(runtimeId);
   }
   keep();
   return false;
