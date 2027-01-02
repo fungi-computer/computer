@@ -41,14 +41,7 @@ if [[ -d "$ssh_source" ]]; then
     install -m 0600 -o "$uid" -g "$uid" "$ssh_source/$name" "$ssh_directory/$name"
   done
 fi
-export HOME=/workspace
-# The image's npm and pnpm prefixes are root-owned. Global installs go into
-# user-owned folders in the persistent home; npm and pnpm create them on first
-# use as this UID. Every Computer process (computerd exec, terminal) inherits
-# this environment. terminal-assets/global-tools.sh (sourced from
-# /etc/profile.d) restores the PATH entries for login shells, because Debian's
-# /etc/profile resets PATH.
-export NPM_CONFIG_PREFIX="$HOME/.npm-global"
-export PNPM_HOME="$HOME/.local/share/pnpm"
-export PATH="$HOME/.local/bin:$NPM_CONFIG_PREFIX/bin:$PNPM_HOME/bin:$PATH"
+# The same public defaults are captured while building the image, before any
+# host environment. Login Bash restores tool PATH entries via global-tools.sh.
+. /opt/fungi/public-shell-env.sh
 exec node /opt/fungi/computer-init.mjs

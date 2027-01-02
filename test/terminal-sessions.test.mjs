@@ -5,7 +5,10 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { mock, test } from "node:test";
-import { startTerminalServer } from "../container/terminal-server.mjs";
+import {
+  sshSessionOptions,
+  startTerminalServer,
+} from "../container/terminal-server.mjs";
 import { maximumSessions } from "../container/terminal-protocol.mjs";
 
 /** node-pty lives only in the image; script(1) owns a real PTY here. */
@@ -161,4 +164,34 @@ test("with a job in every shell a new one is refused by name", async (context) =
     (await frame(refused, "error")).message,
     /16 terminals open or running jobs\. Exit one, or stop the Computer/u,
   );
+});
+
+test("SSH forwards only public image ENV and keeps its cleanup marker in the same OpenSSH option", () => {
+  assert.deepEqual(
+    sshSessionOptions("17", {
+      NODE_EXTRA_CA_CERTS: "/etc/proof/extra-ca.crt",
+      SSL_CERT_FILE: "/tmp/proof-ca.crt",
+      GIT_SSL_CAINFO: "/tmp/proof-ca.crt",
+      PATH: "/workspace/.local/bin:/usr/local/bin:/usr/bin:/bin",
+      NODE_VERSION: "24.20.0",
+      YARN_VERSION: "1.22.22",
+      NPM_CONFIG_PREFIX: "/workspace/.npm-global",
+      PNPM_HOME: "/workspace/.local/share/pnpm",
+      DAEMON_AUTH_TOKEN: "synthetic-proof-only",
+      TEAM_SHARD_ORIGIN: "http://private-proof.invalid",
+      NODE_OPTIONS: "--inspect=0",
+      LD_PRELOAD: "/tmp/proof-loader.so",
+      BASH_ENV: "/tmp/proof-shell.sh",
+      SSH_AUTH_SOCK: "/tmp/proof-agent.sock",
+      COMPUTER_RUNTIME_PRIVILEGE_MODULE: "/opt/fungi/runtime-privileges.mjs",
+    }),
+    [
+      "-o",
+      'SetEnv="FUNGI_SSH_SESSION=17" "NODE_EXTRA_CA_CERTS=/etc/proof/extra-ca.crt" "SSL_CERT_FILE=/tmp/proof-ca.crt" "GIT_SSL_CAINFO=/tmp/proof-ca.crt" "PATH=/workspace/.local/bin:/usr/local/bin:/usr/bin:/bin" "NODE_VERSION=24.20.0" "YARN_VERSION=1.22.22" "NPM_CONFIG_PREFIX=/workspace/.npm-global" "PNPM_HOME=/workspace/.local/share/pnpm"',
+    ],
+  );
+  assert.deepEqual(sshSessionOptions("18", {}), [
+    "-o",
+    'SetEnv="FUNGI_SSH_SESSION=18"',
+  ]);
 });

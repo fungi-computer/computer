@@ -371,6 +371,25 @@ and the terminal server. Initialization mounts before dropping privileges; the
 image removes setuid/setgid helpers. Terminal shell assets live under
 [container/terminal-assets](container/terminal-assets).
 
+SSH command and interactive logins receive an explicit public image environment:
+`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `PATH`,
+`NODE_VERSION`, `YARN_VERSION`, `NPM_CONFIG_PREFIX` and `PNPM_HOME`. The image's
+`public-shell-env.sh` owns the shared startup defaults. Dockerfile sources that
+file after its final ENV and captures only the allowed values into root-owned,
+read-only `/opt/fungi/ssh-image-env.json`. SSH reads that file, never the merged
+boot environment: a host-supplied override under an allowed name does not
+replace the image value. OpenSSH's single `SetEnv` option carries those defaults
+and the existing per-session cleanup marker. OpenSSH quoting preserves
+whitespace, quotes and backslashes literally; there is no shell expansion. Shell
+startup files retain their usual precedence; `~/.ssh/environment` remains
+disabled by `PermitUserEnvironment no`.
+
+This repair requires a new Computer image, not just a Hub update. The public
+boot defaults remain unchanged; build and startup source the same file, and
+image-config metadata does not change. After that image is installed, new starts
+use it. A running Computer keeps its existing image until its next start after
+an ordinary saved sleep or Stop. No forced restart or saved-data change.
+
 The [Forage dependency fixture](test/forage-dependencies/README.md) describes an
 offline dependency layer and its exact source manifest. It is a reproducible
 build fixture, not another runtime package or evidence that generated outputs

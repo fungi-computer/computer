@@ -1,5 +1,26 @@
 # @fungi.computer/computer
 
+## 0.34.0
+
+### Minor Changes
+
+- Changes since 0.33.4:
+
+  - feat(computer): include ffmpeg and ffprobe in hosted images
+  - fix(computer): pin SSH defaults to the image and preserve whitespace
+  - fix(computer): preserve public image environment in SSH sessions
+
+### Patch Changes
+
+- Updated dependencies
+- Updated dependencies
+  - @fungi.computer/agar@0.69.2
+  - @fungi.computer/watchdog@0.6.0
+  - @fungi.computer/knapsack@0.7.12
+  - @fungi.computer/seam@0.3.2
+  - @fungi.computer/computer-contract@0.9.3
+  - @fungi.computer/cordyceps@0.6.12
+
 ## 0.33.4
 
 ### Patch Changes

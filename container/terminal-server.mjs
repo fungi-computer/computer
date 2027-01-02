@@ -14,7 +14,7 @@ import { signalProcess, signalProcessGroup } from "./process-signals.mjs";
 import { spawn } from "node:child_process";
 import { Buffer } from "node:buffer";
 import console from "node:console";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import process from "node:process";
 import { setTimeout } from "node:timers";
@@ -365,10 +365,67 @@ class TerminalSessions {
   }
 }
 
+/**
+ * Public image ENV only: Dockerfile's CA paths, its pinned Node base's
+ * PATH/version labels and public-shell-env.sh's tool defaults. Capture at build,
+ * before the host can supply runtime overrides under these same names.
+ * Never inherit the daemon's other variables into a login (tokens, routes,
+ * privilege controls). OpenSSH builds its own login environment; merely giving
+ * these to the sshd process does not give them to its shell.
+ */
+const sshImageEnvironmentNames = [
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "GIT_SSL_CAINFO",
+  "PATH",
+  "NODE_VERSION",
+  "YARN_VERSION",
+  "NPM_CONFIG_PREFIX",
+  "PNPM_HOME",
+];
+
+const sshImageEnvironmentFile = "/opt/fungi/ssh-image-env.json";
+
+/** Called by Dockerfile after its final ENV, never by Computer startup. */
+export function captureSshImageEnvironment() {
+  writeFileSync(
+    sshImageEnvironmentFile,
+    JSON.stringify(
+      Object.fromEntries(
+        sshImageEnvironmentNames.map((name) => [name, process.env[name]]),
+      ),
+    ),
+    { mode: 0o444 },
+  );
+}
+
+/** One SetEnv: OpenSSH uses only the first occurrence of that option. */
+export function sshSessionOptions(id, imageEnvironment) {
+  const assignments = [sshSessionVariable + "=" + id];
+  for (const name of sshImageEnvironmentNames) {
+    const value = imageEnvironment[name];
+    if (value !== undefined) assignments.push(name + "=" + value);
+  }
+  return [
+    "-o",
+    // OpenSSH argv_split quoting, not JSON: keep LF/TAB bytes inside quotes.
+    "SetEnv=" +
+      assignments
+        .map(
+          (value) =>
+            '"' + value.replaceAll("\\", "\\\\").replaceAll('"', '\\"') + '"',
+        )
+        .join(" "),
+  ];
+}
+
 function spawnFixedSshd(id) {
+  const imageEnvironment = JSON.parse(
+    readFileSync(sshImageEnvironmentFile, "utf8"),
+  );
   return spawn(
     sshd,
-    [...sshdArguments, "-o", `SetEnv=${sshSessionVariable}=${id}`],
+    [...sshdArguments, ...sshSessionOptions(id, imageEnvironment)],
     {
       cwd: "/",
       // Its own process group, so one signal reaches sshd and its helpers.
@@ -376,7 +433,7 @@ function spawnFixedSshd(id) {
       // sshd's own log (VERBOSE, with each certificate's key id) goes to this
       // process's stderr, which the container runtime collects.
       stdio: ["pipe", "pipe", "inherit"],
-      env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin" },
+      env: { PATH: imageEnvironment.PATH },
     },
   );
 }

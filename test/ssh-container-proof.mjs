@@ -52,13 +52,30 @@ async function keygen(...args) {
 }
 
 /** Start a Computer; `ssh` is the directory vmd's guest config would supply. */
-async function start(ssh) {
+async function start(ssh, certificate) {
   const container = (
     await docker(
       "run",
       "-d",
       ...owner.runLabels,
+      ...(certificate === undefined
+        ? []
+        : [
+            "-v",
+            certificate +
+              ":/etc/cloudflare/certs/cloudflare-containers-ca.crt:ro",
+            "-v",
+            certificate + ":/tmp/fungi-ca-bundle.crt:ro",
+          ]),
       ...(ssh === undefined ? [] : ["-v", `${ssh}:/run/fungi-vm/ssh:ro`]),
+      "-e",
+      "DAEMON_AUTH_TOKEN=synthetic-proof-only",
+      "-e",
+      'NODE_VERSION=host-only spaces "quotes"\n\t$HOME $(false)\\tail',
+      "-e",
+      "COMPUTER_VM_SIGNING_KEY=synthetic-signing-canary",
+      "-e",
+      "TEAM_SHARD_ORIGIN=http://private-proof.invalid",
       "-p",
       "127.0.0.1::7681",
       image,
@@ -144,7 +161,7 @@ async function listening(container) {
   ].sort((a, b) => a - b);
 }
 
-function ssh(directory, address, options, command, environment = {}) {
+function ssh(directory, address, options, command, environment = {}, input) {
   const args = [
     "-F",
     "/dev/null",
@@ -166,8 +183,9 @@ function ssh(directory, address, options, command, environment = {}) {
   ];
   const child = spawn("ssh", args, {
     env: { ...process.env, ...environment },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   });
+  if (input !== undefined) child.stdin.end(input);
   const result = { stdout: "", stderr: "" };
   child.stdout.on("data", (chunk) => (result.stdout += String(chunk)));
   child.stderr.on("data", (chunk) => (result.stderr += String(chunk)));
@@ -251,11 +269,67 @@ async function runProof(directory) {
   ]);
   const foreign = await sign("foreign", otherVmId, "-30s:+300s");
 
-  const { container, address } = await start(guest);
+  // A local CA/server replaces the hosted egress CA without any network spend.
+  // Node's real fetch must trust it using the image's NODE_EXTRA_CA_CERTS.
+  const certificate = join(directory, "tls.crt");
+  const tlsKey = join(directory, "tls.key");
+  await run("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-nodes",
+    "-days",
+    "1",
+    "-keyout",
+    tlsKey,
+    "-out",
+    certificate,
+    "-subj",
+    "/CN=localhost",
+    "-addext",
+    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ]);
+  const { container, address } = await start(guest, certificate);
   try {
     const uid = (
       await docker("exec", container, "cat", "/opt/fungi/.computer-uid")
     ).trim();
+    await docker(
+      "exec",
+      "--user",
+      uid + ":" + uid,
+      container,
+      "node",
+      "-e",
+      'const fs=require("node:fs"),assert=require("node:assert/strict"),path="/opt/fungi/ssh-image-env.json",stat=fs.statSync(path);assert.equal(stat.uid,0);assert.equal(stat.mode&0o777,0o444);assert.throws(()=>fs.accessSync(path,fs.constants.W_OK),error=>["EACCES","EROFS","EPERM"].includes(error.code))',
+    );
+    await docker("cp", tlsKey, container + ":/var/tmp/ssh-env-tls.key");
+    await docker(
+      "exec",
+      "-d",
+      container,
+      "node",
+      "-e",
+      'const fs=require("node:fs");require("node:https").createServer({key:fs.readFileSync("/var/tmp/ssh-env-tls.key"),cert:fs.readFileSync(process.env.NODE_EXTRA_CA_CERTS)},(_request,response)=>response.end("image-ca-ok")).listen(9443,"127.0.0.1")',
+    );
+    await eventually(async () => {
+      try {
+        return (
+          (
+            await docker(
+              "exec",
+              container,
+              "node",
+              "-e",
+              'fetch("https://127.0.0.1:9443").then(r=>r.text()).then(text=>process.stdout.write(text))',
+            )
+          ).trim() === "image-ca-ok"
+        );
+      } catch {
+        return false;
+      }
+    }, "the image's Node fetch never trusted its local CA");
     const portsBefore = await listening(container);
     assert.deepEqual(
       portsBefore.filter((port) => port === 22),
@@ -269,6 +343,94 @@ async function runProof(directory) {
     ]).done;
     assert.equal(ok.code, 0, ok.stderr);
     assert.equal(ok.stdout, "ok\nfungi\n/workspace\n");
+
+    // Docker supplies the independent image baseline. Daemon-only variables
+    // must not cross this boundary, even when they exist on terminal-server.
+    const imageEnvironment = JSON.parse(
+      await docker(
+        "image",
+        "inspect",
+        "--format",
+        "{{json .Config.Env}}",
+        image,
+      ),
+    );
+    const fromImage = Object.fromEntries(
+      imageEnvironment.map((entry) => {
+        const equals = entry.indexOf("=");
+        return [entry.slice(0, equals), entry.slice(equals + 1)];
+      }),
+    );
+    const publicKeys = [
+      "NODE_EXTRA_CA_CERTS",
+      "SSL_CERT_FILE",
+      "GIT_SSL_CAINFO",
+      "NODE_VERSION",
+      "YARN_VERSION",
+    ];
+    const expectedEnvironment = Object.fromEntries(
+      publicKeys.map((name) => [name, fromImage[name]]),
+    );
+    const environmentScript =
+      'node -e \'(async()=>{console.log("ENV"+"PROOF:"+JSON.stringify(process.env));console.log("TLS"+"PROOF:"+await(await fetch("https://127.0.0.1:9443")).text())})().catch(error=>{console.error(error.message);process.exit(1)})\'';
+    for (const [mode, options, command, input] of [
+      ["command", [], [environmentScript], undefined],
+      ["interactive", ["-tt"], [], environmentScript + "\nexit\n"],
+    ]) {
+      const answer = await ssh(
+        directory,
+        address,
+        [...identity(key, valid), ...options],
+        command,
+        {},
+        input,
+      ).done;
+      assert.equal(answer.code, 0, mode + ": " + answer.stderr);
+      assert.ok(
+        answer.stdout.includes("TLSPROOF:image-ca-ok"),
+        mode + " Node fetch did not trust the image CA",
+      );
+      const line = answer.stdout
+        .split(/\r?\n/u)
+        .find((text) => text.startsWith("ENVPROOF:"));
+      assert.ok(line, mode + " did not return its environment");
+      const environment = JSON.parse(line.slice("ENVPROOF:".length));
+      assert.deepEqual(
+        Object.fromEntries(publicKeys.map((name) => [name, environment[name]])),
+        expectedEnvironment,
+        mode + " must receive the image's public CA environment",
+      );
+      for (const name of [
+        "DAEMON_AUTH_TOKEN",
+        "TEAM_SHARD_ORIGIN",
+        "COMPUTER_VM_SIGNING_KEY",
+        "COMPUTER_RUNTIME_UID",
+        "COMPUTER_RUNTIME_PRIVILEGE_MODULE",
+        "PORT",
+        "COMPUTER_TERMINAL_PORT",
+      ])
+        assert.equal(environment[name], undefined, mode + " leaked " + name);
+      assert.ok(
+        environment.FUNGI_SSH_SESSION,
+        mode + " lost its process cleanup marker",
+      );
+      // Public image startup defaults, shared with the Agent's Runner and PTY.
+      assert.equal(
+        environment.NPM_CONFIG_PREFIX,
+        "/workspace/.npm-global",
+        mode,
+      );
+      assert.equal(environment.PNPM_HOME, "/workspace/.local/share/pnpm", mode);
+      for (const directory of [
+        "/workspace/.local/bin",
+        "/workspace/.npm-global/bin",
+        "/workspace/.local/share/pnpm/bin",
+      ])
+        assert.ok(
+          environment.PATH.split(":").includes(directory),
+          mode + " lost a global-tool PATH entry",
+        );
+    }
 
     // Everything else is refused with ssh's own authentication failure (255).
     const refusals = [
@@ -471,6 +633,10 @@ async function runProof(directory) {
   return `${JSON.stringify({
     proof: "computer-ssh-container",
     validCertificate: "ok",
+    commandImageEnvironment: "ok",
+    interactiveImageEnvironment: "ok",
+    localNodeFetch: "trusted",
+    daemonEnvironmentLeaked: false,
     expired: 255,
     otherVm: 255,
     bareKey: 255,

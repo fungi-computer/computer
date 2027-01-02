@@ -60,7 +60,7 @@ FROM node:24.20.0-trixie-slim@sha256:a747ad80c8a161b650d79a6da9c422005b91148b18b
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     fuse3 libfuse2t64 ca-certificates curl git procps s6 tini openssh-server \
-    python3 python3-venv gcc libc6-dev gh ripgrep xz-utils poppler-utils util-linux \
+    python3 python3-venv gcc libc6-dev gh ripgrep xz-utils poppler-utils util-linux ffmpeg \
   && rm -f /etc/ssh/ssh_host_* \
   && rm -rf /var/lib/apt/lists/*
 
@@ -99,7 +99,7 @@ COPY --chmod=755 container/fungi-services /usr/local/bin/fungi-services
 COPY container/runtime-privileges.mjs /opt/fungi/
 COPY --from=terminal /opt/fungi/runtime-privileges.node /opt/fungi/
 COPY --from=terminal /opt/fungi/node_modules /opt/fungi/node_modules
-COPY container/package.json container/computer-init.mjs container/computer-start.sh container/fungi-services.mjs container/services-render.mjs container/process-signals.mjs container/resource-bounds.mjs container/terminal-server.mjs container/terminal-runtime.mjs container/terminal-protocol.mjs container/sshd_config /opt/fungi/
+COPY container/package.json container/computer-init.mjs container/computer-start.sh container/public-shell-env.sh container/fungi-services.mjs container/services-render.mjs container/process-signals.mjs container/resource-bounds.mjs container/terminal-server.mjs container/terminal-runtime.mjs container/terminal-protocol.mjs container/sshd_config /opt/fungi/
 COPY container/terminal-assets/bashrc container/terminal-assets/git-prompt.sh container/terminal-assets/global-tools.sh /opt/fungi/terminal-assets/
 RUN chmod -R a+rX /opt/fungi \
   && printf '\n. /opt/fungi/terminal-assets/bashrc\n' >> /etc/bash.bashrc \
@@ -119,6 +119,9 @@ ENV COMPUTER_TERMINAL_PORT=7681
 ENV NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt
 ENV SSL_CERT_FILE=/tmp/fungi-ca-bundle.crt
 ENV GIT_SSL_CAINFO=/tmp/fungi-ca-bundle.crt
+# No boot environment (including overrides of admitted names) can enter this
+# root-owned file. It is read only after privileges drop; never rewritten at boot.
+RUN . /opt/fungi/public-shell-env.sh && node --input-type=module -e 'import { captureSshImageEnvironment } from "/opt/fungi/terminal-server.mjs"; captureSshImageEnvironment()'
 EXPOSE 8080 7681
 
 # tini is PID 1 and only reaps orphans and forwards signals. computer-init is

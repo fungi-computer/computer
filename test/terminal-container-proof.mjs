@@ -188,6 +188,29 @@ async function runProof() {
   const first = open(base, session);
   await until(first, '"type":"ready"');
   await until(first, "fungi@Home");
+
+  // The same CA ENV used by computerd and SSH also reaches the Shed PTY.
+  const imageEnvironment = JSON.parse(
+    await docker("image", "inspect", "--format", "{{json .Config.Env}}", image),
+  );
+  const fromImage = Object.fromEntries(
+    imageEnvironment.map((entry) => {
+      const equals = entry.indexOf("=");
+      return [entry.slice(0, equals), entry.slice(equals + 1)];
+    }),
+  );
+  const caNames = ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "GIT_SSL_CAINFO"];
+  const environmentScript =
+    "console.log(" +
+    JSON.stringify("TERMINAL_ENV:") +
+    "+JSON.stringify(" +
+    JSON.stringify(caNames) +
+    ".map(name=>process.env[name])))";
+  type(first, "node -e '" + environmentScript + "'\n");
+  await until(
+    first,
+    "TERMINAL_ENV:" + JSON.stringify(caNames.map((name) => fromImage[name])),
+  );
   assert.deepEqual(await (await fetch(`http://${address}/sessions`)).json(), {
     attached: 1,
   });
