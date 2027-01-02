@@ -1,5 +1,15 @@
 # @fungi.computer/computer
 
+## 0.34.1
+
+### Patch Changes
+
+- Updated dependencies
+  - @fungi.computer/seam@0.3.3
+  - @fungi.computer/knapsack@0.7.13
+  - @fungi.computer/computer-contract@0.9.4
+  - @fungi.computer/cordyceps@0.6.13
+
 ## 0.34.0
 
 ### Minor Changes
